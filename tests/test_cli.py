@@ -50,6 +50,10 @@ class FakeDevice:
         self.calls.append(("listen", seconds))
         return self.notifications
 
+    def auth_probe(self, seconds=2.0):
+        self.calls.append(("auth_probe",))
+        return self.notifications
+
 
 def run_main(argv, device):
     def factory(address, timeout):
@@ -71,7 +75,7 @@ class TestCli(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0)
-        for name in ("anc", "battery", "gaming", "status", "listen"):
+        for name in ("anc", "battery", "gaming", "status", "listen", "auth-probe"):
             self.assertIn(name, result.stdout)
 
     def test_listen_help_subprocess(self):
@@ -91,6 +95,15 @@ class TestCli(unittest.TestCase):
         self.assertTrue(device.debug)
         self.assertTrue(device.listen_mode)
         self.assertIn(("listen", 5.0), device.calls)
+        self.assertTrue(device.closed)
+
+    def test_auth_probe_dispatch_sets_mode_and_debug(self):
+        device = FakeDevice()
+        code, _out, _err = run_main(["auth-probe"], device)
+        self.assertEqual(code, 0)
+        self.assertTrue(device.debug)
+        self.assertTrue(device.listen_mode)
+        self.assertIn(("auth_probe",), device.calls)
         self.assertTrue(device.closed)
 
     def test_default_timeout_is_7s(self):

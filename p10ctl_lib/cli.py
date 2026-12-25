@@ -56,6 +56,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="how many seconds to listen",
     )
 
+    subparsers.add_parser(
+        "auth-probe",
+        help=(
+            "write the RcspAuth reset frame and listen 2 s for a raw reply "
+            "(diagnostic only)"
+        ),
+    )
+
     return parser
 
 
@@ -74,11 +82,15 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
     device = None
     try:
         device = device_factory(args.address, args.timeout)
-        if args.debug or args.command == "listen":
+        if args.debug or args.command in ("listen", "auth-probe"):
             device.debug = True
-        if args.command == "listen":
+        if args.command in ("listen", "auth-probe"):
             device.listen_mode = True
         device.open()
+
+        if args.command == "auth-probe":
+            device.auth_probe()
+            return 0
 
         if args.command == "listen":
             device.listen(args.seconds)

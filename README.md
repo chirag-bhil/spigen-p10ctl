@@ -74,6 +74,10 @@ From a checkout:
 
 # listen for notifications for 10 seconds without writing anything
 ./p10ctl listen 10
+
+# diagnostic only — writes the RcspAuth reset frame and listens 2 s for a raw reply
+# (no auth crypto implemented yet)
+./p10ctl auth-probe
 ```
 
 Pass `--address AA:BB:CC:DD:EE:FF` to select a specific headphone and `--timeout SECONDS` to
@@ -81,8 +85,11 @@ change the BLE response timeout (default 7 seconds).
 Add `--debug` to print BlueZ discovery progress and, when something fails, a diagnostic report.
 It also prints every GATT service and characteristic (UUID + Flags), the chosen write/notify
 characteristic, the hex of each written frame (with its write type), the result of
-`WriteValue`, the CCCD subscription state (`notify: CCCD <path> = 01 00 (enabled)` /
-`(DISABLED)`), StartNotify/AcquireNotify results, and the hex of every notification received.
+`WriteValue`, the CCCD subscription state read with `GattDescriptor1.ReadValue` and polled up to
+2 s (`notify: CCCD <path> = 01 00 (enabled)` / `(DISABLED)`), StartNotify/AcquireNotify results
+(StartNotify success and AcquireNotify `InProgress` are both treated as subscribed), the notify
+characteristic MTU (`notify: MTU <path> = <value>`), and the hex of every notification received.
+`battery` sends `0x03` then `0xC1` 80 ms apart and accepts either reply.
 
 `p10ctl listen SECONDS` subscribes like the normal commands but sends no frames at all: it prints
 every GATT characteristic `Value` notification from any path plus `Connected` /
@@ -96,7 +103,8 @@ user, not with `sudo`.
 ## Safety
 
 Writes are limited to the documented RCSP frames by an allowlist in code: unknown opcodes and
-arbitrary payloads are refused before any D-Bus call. Writes are rate-limited (at least 50 ms
+arbitrary payloads are refused before any D-Bus call. The RcspAuth reset frame is the only new
+allowed frame and is used only by `p10ctl auth-probe`. Writes are rate-limited (at least 50 ms
 apart, one in flight at a time), and read-only commands never write; `p10ctl listen` sends no
 writes at all. See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the full protocol and hard limits.
 
@@ -116,8 +124,9 @@ and confirmed against
 [Depth118/Spigen-Audio-CTRL](https://github.com/Depth118/Spigen-Audio-CTRL) (official app HCI
 log + decompiled RCSP library), both MIT licensed. Thanks to their authors for publishing the
 protocol notes. The confirmed RCSP frame format and response layout follow
-Depth118/Spigen-Audio-CTRL; the older reference's `0x03` battery opcode does not exist on this
-hardware.
+Depth118/Spigen-Audio-CTRL; the `0x03` GetTargetInfo handshake and RcspAuth reset frame are
+documented by
+[JonyBepary/OpenRCSP-SDK](https://github.com/JonyBepary/OpenRCSP-SDK).
 
 ## License
 

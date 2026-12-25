@@ -41,6 +41,7 @@ class FakeBus:
         self.discovery_errors = {}
         self.start_notify_errors = {}
         self.acquire_notify = None
+        self.descriptor_values = {}
         self.write_return = None
         self.services = {}
         self.connected_override = {}
@@ -163,6 +164,21 @@ class FakeInterface:
 
     def ReadValue(self, options):
         self._log("ReadValue", dict(options))
+        if self.iface == bluez.GATT_DESCRIPTOR:
+            if self.path in self.bus.descriptor_values:
+                values = self.bus.descriptor_values[self.path]
+                if isinstance(values, list):
+                    return values.pop(0) if len(values) > 1 else values[0]
+                return values
+            try:
+                return bytes(
+                    self.bus.objects[self.path][bluez.GATT_DESCRIPTOR]["Value"]
+                )
+            except KeyError as error:
+                raise FakeDBusException(
+                    "org.freedesktop.DBus.Error.UnknownProperty: Value",
+                    name="org.freedesktop.DBus.Error.UnknownProperty",
+                ) from error
         return b"\x4d"
 
 
@@ -863,7 +879,7 @@ class TestBleOpen(unittest.TestCase):
             dev._write(ble.protocol.encode_gaming(True, 1))
         self.assertEqual(self.bus.calls, [])
 
-    def test_battery_and_hardware_matchers_accept_only_0xc1_responses(self):
+    def test_battery_and_hardware_matchers(self):
         self._add(
             device(A2DP),
             characteristic(A2DP, 0, AE01, ["write"]),
@@ -874,20 +890,36 @@ class TestBleOpen(unittest.TestCase):
         try:
             captured = {}
 
-            def fake_query(packet, matcher, timeout=None):
+            def fake_query(packet, matcher, timeout=None, follow_up=None):
                 captured["packet"] = packet
                 captured["matcher"] = matcher
+                captured["follow_up"] = follow_up
                 return None
 
             with mock.patch.object(dev, "_query", side_effect=fake_query):
                 dev.battery()
             self.assertEqual(
                 captured["packet"],
+                ble.protocol.encode_target_info_request(1),
+            )
+            self.assertEqual(
+                captured["packet"],
+                bytes.fromhex("FEDCBAC003000601FFFFFFFF00EF"),
+            )
+            self.assertEqual(
+                captured["follow_up"],
+                ble.protocol.encode_adv_info_request(2),
+            )
+            self.assertEqual(
+                captured["follow_up"],
                 bytes.fromhex("FEDCBAC0C1000502FFFFFFFFEF"),
             )
             matcher = captured["matcher"]
             self.assertEqual(
                 matcher(bytes.fromhex("FEDCBA00C100050001020049EF")), 73
+            )
+            self.assertEqual(
+                matcher(bytes.fromhex("FEDCBA000300050001020149EF")), 73
             )
             self.assertIsNone(
                 matcher(bytes.fromhex("FEDCBAC0C1000401020049EF"))
@@ -899,9 +931,15 @@ class TestBleOpen(unittest.TestCase):
                 matcher(bytes.fromhex("FEDCBA00C100050101020049EF"))
             )
 
+            captured.clear()
             with mock.patch.object(dev, "_query", side_effect=fake_query):
                 info = dev.hardware()
             self.assertIsInstance(info, ble.protocol.AdvInfo)
+            self.assertIsNone(captured["follow_up"])
+            self.assertEqual(
+                captured["packet"],
+                ble.protocol.encode_adv_info_request(3),
+            )
             self.assertEqual(
                 captured["packet"],
                 bytes.fromhex("FEDCBAC0C1000503FFFFFFFFEF"),
@@ -918,6 +956,9 @@ class TestBleOpen(unittest.TestCase):
             )
             self.assertIsNone(
                 matcher(bytes.fromhex("FEDCBA00C100050101020049EF"))
+            )
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBA000300050001020149EF"))
             )
         finally:
             dev.close()
@@ -984,6 +1025,7 @@ class TestBleOpen(unittest.TestCase):
             dev.open()
         try:
             self.bus.calls.clear()
+            self.sleep_mock.reset_mock()
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 dev.battery()
@@ -993,18 +1035,31 @@ class TestBleOpen(unittest.TestCase):
             self.assertIn(
                 "query: no matching notification before timeout", report
             )
+            self.assertTrue(
+                any(
+                    call == mock.call(ble.FOLLOW_UP_DELAY)
+                    for call in self.sleep_mock.call_args_list
+                )
+            )
             calls = self.bus.find(
                 bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
             )
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 4)
             self.assertEqual(
                 calls[0][3],
+                bytes.fromhex("FEDCBAC003000601FFFFFFFF00EF"),
+            )
+            self.assertEqual(
+                calls[1][3],
                 bytes.fromhex("FEDCBAC0C1000502FFFFFFFFEF"),
             )
-            self.assertEqual(calls[0][3], calls[1][3])
             self.assertEqual(
-                calls[0][3],
-                ble.protocol.encode_adv_info_request(2),
+                calls[2][3],
+                ble.protocol.encode_target_info_request(3),
+            )
+            self.assertEqual(
+                calls[3][3],
+                ble.protocol.encode_adv_info_request(4),
             )
             with contextlib.redirect_stderr(io.StringIO()):
                 info = dev.hardware()
@@ -1012,12 +1067,12 @@ class TestBleOpen(unittest.TestCase):
             calls = self.bus.find(
                 bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
             )
-            self.assertEqual(len(calls), 4)
+            self.assertEqual(len(calls), 6)
             self.assertEqual(
-                calls[2][3],
-                ble.protocol.encode_adv_info_request(3),
+                calls[4][3],
+                ble.protocol.encode_adv_info_request(5),
             )
-            self.assertEqual(calls[2][3], calls[3][3])
+            self.assertEqual(calls[4][3], calls[5][3])
         finally:
             dev.close()
 
@@ -1036,12 +1091,23 @@ class TestBleOpen(unittest.TestCase):
             calls = self.bus.find(
                 bluez.CHARACTERISTIC, dev_debug.write_path, "WriteValue"
             )
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 4)
             self.assertEqual(
                 calls[0][3],
-                ble.protocol.encode_adv_info_request(dev_debug._sequence),
+                ble.protocol.encode_target_info_request(1),
             )
-            self.assertEqual(calls[0][3], calls[1][3])
+            self.assertEqual(
+                calls[1][3],
+                ble.protocol.encode_adv_info_request(2),
+            )
+            self.assertEqual(
+                calls[2][3],
+                ble.protocol.encode_target_info_request(3),
+            )
+            self.assertEqual(
+                calls[3][3],
+                ble.protocol.encode_adv_info_request(4),
+            )
         finally:
             dev_debug.close()
 
@@ -1063,6 +1129,7 @@ class TestBleOpen(unittest.TestCase):
 
     def test_start_notify_logs_and_enabled_cccd_skips_acquire(self):
         notify_path = f"{A2DP}/service0001/char0001"
+        cccd_path = f"{notify_path}/desc0000"
         self._add(
             device(A2DP),
             characteristic(A2DP, 0, AE01, ["write"]),
@@ -1077,18 +1144,31 @@ class TestBleOpen(unittest.TestCase):
             report = err.getvalue()
             self.assertIn("notify: StartNotify() -> None", report)
             self.assertIn(
-                f"notify: CCCD {notify_path}/desc0000 = 01 00 (enabled)",
+                f"notify: CCCD {cccd_path} = 01 00 (enabled)",
                 report,
+            )
+            self.assertEqual(
+                self.bus.find(bluez.GATT_DESCRIPTOR, cccd_path, "ReadValue"),
+                [
+                    (
+                        bluez.GATT_DESCRIPTOR,
+                        cccd_path,
+                        "ReadValue",
+                        {},
+                    )
+                ],
             )
             self.assertEqual(
                 self.bus.find(bluez.CHARACTERISTIC, notify_path, "AcquireNotify"),
                 [],
             )
+            self.sleep_mock.assert_any_call(ble.NOTIFY_SETTLE)
         finally:
             dev.close()
 
     def test_already_notifying_is_subscribed_and_skips_acquire(self):
         notify_path = f"{A2DP}/service0001/char0001"
+        cccd_path = f"{notify_path}/desc0000"
         self._add(
             device(A2DP),
             characteristic(A2DP, 0, AE01, ["write"]),
@@ -1107,8 +1187,16 @@ class TestBleOpen(unittest.TestCase):
             report = err.getvalue()
             self.assertIn("notify: StartNotify() AlreadyNotifying", report)
             self.assertIn(
-                f"notify: CCCD {notify_path}/desc0000 = 01 00 (enabled)",
+                f"notify: CCCD {cccd_path} = 01 00 (enabled)",
                 report,
+            )
+            self.assertEqual(
+                len(
+                    self.bus.find(
+                        bluez.GATT_DESCRIPTOR, cccd_path, "ReadValue"
+                    )
+                ),
+                1,
             )
             self.assertEqual(
                 self.bus.find(bluez.CHARACTERISTIC, notify_path, "AcquireNotify"),
@@ -1117,8 +1205,9 @@ class TestBleOpen(unittest.TestCase):
         finally:
             dev.close()
 
-    def test_disabled_cccd_triggers_acquire_notify_fallback(self):
+    def test_disabled_cccd_still_subscribed_via_start_notify(self):
         notify_path = f"{A2DP}/service0001/char0001"
+        cccd_path = f"{notify_path}/desc0000"
         self._add(
             device(A2DP),
             characteristic(A2DP, 0, AE01, ["write"]),
@@ -1132,22 +1221,21 @@ class TestBleOpen(unittest.TestCase):
         try:
             report = err.getvalue()
             self.assertIn(
-                f"notify: CCCD {notify_path}/desc0000 = 00 00 (DISABLED)",
+                f"notify: CCCD {cccd_path} = 00 00 (DISABLED)",
                 report,
             )
-            self.assertIn("notify: AcquireNotify failed:", report)
             self.assertIn(
-                "notify: no subscription (StartNotify and AcquireNotify both failed)",
-                report,
+                "notify: subscription active via StartNotify", report
             )
             self.assertEqual(
-                len(self.bus.find(bluez.CHARACTERISTIC, notify_path, "AcquireNotify")),
-                1,
+                self.bus.find(bluez.CHARACTERISTIC, notify_path, "AcquireNotify"),
+                [],
             )
+            self.assertNotIn("notify: no subscription", report)
         finally:
             dev.close()
 
-    def test_missing_cccd_and_acquire_failure_are_logged(self):
+    def test_missing_cccd_with_start_notify_success(self):
         notify_path = f"{A2DP}/service0001/char0001"
         self._add(
             device(A2DP),
@@ -1161,6 +1249,34 @@ class TestBleOpen(unittest.TestCase):
         try:
             report = err.getvalue()
             self.assertIn(f"notify: CCCD not found for {notify_path}", report)
+            self.assertIn(
+                "notify: subscription active via StartNotify", report
+            )
+            self.assertEqual(
+                self.bus.find(bluez.CHARACTERISTIC, notify_path, "AcquireNotify"),
+                [],
+            )
+            self.assertNotIn("notify: no subscription", report)
+        finally:
+            dev.close()
+
+    def test_start_notify_and_acquire_both_fail(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.bus.start_notify_errors[notify_path] = FakeDBusException(
+            "org.bluez.Error.NotSupported: Operation is not supported",
+            name="org.bluez.Error.NotSupported",
+        )
+        dev = ble.Device(debug=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
             self.assertIn("notify: AcquireNotify failed:", report)
             self.assertIn(
                 "notify: no subscription (StartNotify and AcquireNotify both failed)",
@@ -1168,6 +1284,118 @@ class TestBleOpen(unittest.TestCase):
             )
         finally:
             dev.close()
+
+    def test_cccd_poll_waits_for_enabled(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        cccd_path = f"{notify_path}/desc0000"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+            cccd(notify_path, b"\x01\x00"),
+        )
+        self.bus.descriptor_values[cccd_path] = [
+            b"\x00\x00",
+            b"\x00\x00",
+            b"\x01\x00",
+        ]
+        dev = ble.Device(debug=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
+            self.assertIn(
+                f"notify: CCCD {cccd_path} = 01 00 (enabled)",
+                report,
+            )
+            self.assertEqual(
+                len(
+                    self.bus.find(
+                        bluez.GATT_DESCRIPTOR, cccd_path, "ReadValue"
+                    )
+                ),
+                3,
+            )
+            poll_calls = [
+                call
+                for call in self.sleep_mock.call_args_list
+                if call == mock.call(ble.CCCD_POLL_INTERVAL)
+            ]
+            self.assertGreaterEqual(len(poll_calls), 2)
+            self.sleep_mock.assert_any_call(ble.NOTIFY_SETTLE)
+        finally:
+            dev.close()
+
+    def test_acquire_notify_inprogress_means_subscribed(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.bus.start_notify_errors[notify_path] = FakeDBusException(
+            "org.bluez.Error.NotSupported: Operation is not supported",
+            name="org.bluez.Error.NotSupported",
+        )
+        self.bus.acquire_notify = FakeDBusException(
+            "org.bluez.Error.InProgress: In Progress",
+            name="org.bluez.Error.InProgress",
+        )
+        dev = ble.Device(debug=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
+            self.assertIn("notify: AcquireNotify InProgress", report)
+            self.assertNotIn("notify: no subscription", report)
+            self.sleep_mock.assert_any_call(ble.NOTIFY_SETTLE)
+        finally:
+            dev.close()
+
+    def test_mtu_is_logged(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.objects[notify_path][bluez.CHARACTERISTIC]["MTU"] = 23
+        dev = ble.Device(debug=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
+            self.assertIn(f"notify: MTU {notify_path} = 23", report)
+            self.assertIn("small:", report)
+        finally:
+            dev.close()
+
+        self.objects = tree(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.bus = FakeBus(self.objects)
+        self.objects[notify_path][bluez.CHARACTERISTIC]["MTU"] = 247
+        _state["bus"] = self.bus
+        dev = ble.Device(debug=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
+            self.assertIn(f"notify: MTU {notify_path} = 247", report)
+            self.assertNotIn("small:", report)
+        finally:
+            dev.close()
+
+    def test_first_sequence_is_one(self):
+        dev = ble.Device()
+        self.assertEqual(dev._next_sequence(), 1)
+        self.assertEqual(dev._next_sequence(), 2)
 
     def test_start_notify_failure_uses_acquire_notify_pipe_for_query(self):
         notify_path = f"{A2DP}/service0001/char0001"
@@ -1189,8 +1417,12 @@ class TestBleOpen(unittest.TestCase):
         self.bus.acquire_notify = lambda path: (FakeUnixFd(), 23)
         response = bytes.fromhex("FEDCBA00C100050001020049EF")
 
+        sent = []
+
         def on_write(path, value, options):
-            os.write(write_fd, response)
+            if not sent:
+                sent.append(True)
+                os.write(write_fd, response)
 
         self.bus.on_write = on_write
 
@@ -1230,7 +1462,15 @@ class TestBleOpen(unittest.TestCase):
             calls = self.bus.find(
                 bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
             )
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[0][3],
+                ble.protocol.encode_target_info_request(1),
+            )
+            self.assertEqual(
+                calls[1][3],
+                ble.protocol.encode_adv_info_request(2),
+            )
         finally:
             dev.close()
             os.close(write_fd)
@@ -1264,7 +1504,15 @@ class TestBleOpen(unittest.TestCase):
             calls = self.bus.find(
                 bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
             )
-            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[0][3],
+                ble.protocol.encode_target_info_request(1),
+            )
+            self.assertEqual(
+                calls[1][3],
+                ble.protocol.encode_adv_info_request(2),
+            )
             report = err.getvalue()
             self.assertIn("query: attempt 1/2, waiting up to 7.0s", report)
             self.assertIn(f"(notify={notify_path})", report)
@@ -1272,6 +1520,85 @@ class TestBleOpen(unittest.TestCase):
             self.assertNotIn(
                 "query: no matching notification before timeout", report
             )
+        finally:
+            dev.close()
+
+    def test_auth_probe_writes_reset_frame_and_logs_reply(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        dev.listen_mode = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        reply = bytes.fromhex("0111111111111111111111111111111111")
+
+        def on_write(path, value, options):
+            if value == ble.protocol.AUTH_RESET_FRAME:
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply},
+                    [],
+                    path=notify_path,
+                )
+
+        self.bus.on_write = on_write
+        orig_glib = ble.GLib
+        fake_glib = types.SimpleNamespace(
+            MainLoop=orig_glib.MainLoop,
+            timeout_add=orig_glib.timeout_add,
+            source_remove=orig_glib.source_remove,
+        )
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                with mock.patch.object(ble, "GLib", fake_glib):
+                    count = dev.auth_probe()
+            report = err.getvalue()
+            self.assertEqual(count, 1)
+            self.assertIn(
+                "auth: writing reset frame fedcbac00600020001ef", report
+            )
+            self.assertIn(
+                f"notification: {notify_path} hex={reply.hex()}", report
+            )
+            self.assertIn("auth: 1 reply(ies) in 2.0s", report)
+            self.assertIn("auth: 17-byte reply seen", report)
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][3], ble.protocol.AUTH_RESET_FRAME)
+        finally:
+            dev.close()
+
+    def test_auth_probe_no_reply(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        dev.listen_mode = True
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        orig_glib = ble.GLib
+        fake_glib = types.SimpleNamespace(
+            MainLoop=orig_glib.MainLoop,
+            timeout_add=orig_glib.timeout_add,
+            source_remove=orig_glib.source_remove,
+        )
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err):
+                with mock.patch.object(ble, "GLib", fake_glib):
+                    count = dev.auth_probe()
+            report = err.getvalue()
+            self.assertEqual(count, 0)
+            self.assertIn("auth: no reply in 2.0s", report)
         finally:
             dev.close()
 

@@ -226,6 +226,8 @@ class TestValidateWriteFrame(unittest.TestCase):
     def test_all_encoders_are_allowed(self):
         frames = [
             protocol.encode_adv_info_request(),
+            protocol.encode_target_info_request(),
+            protocol.AUTH_RESET_FRAME,
             protocol.encode_gaming(True),
             protocol.encode_gaming(False),
         ]
@@ -234,6 +236,42 @@ class TestValidateWriteFrame(unittest.TestCase):
             with self.subTest(frame=frame.hex()):
                 protocol.validate_write_frame(frame)
                 self.assertTrue(protocol.is_allowed_frame(frame))
+
+    def test_target_info_request_allowed(self):
+        frame = protocol.encode_target_info_request(1)
+        self.assertEqual(
+            frame, bytes.fromhex("FEDCBAC003000601FFFFFFFF00EF")
+        )
+        protocol.validate_write_frame(frame)
+        self.assertTrue(protocol.is_allowed_frame(frame))
+
+    def test_target_info_other_payload_refused(self):
+        for payload in (b"", b"\xff\xff\xff\xff"):
+            frame = protocol.pack_rcsp(0x03, payload, 1)
+            with self.subTest(payload=payload.hex()):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
+                    protocol.validate_write_frame(frame)
+                self.assertIn("0x03", str(ctx.exception))
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_auth_reset_frame_exactly_allowed(self):
+        self.assertTrue(protocol.is_allowed_frame(protocol.AUTH_RESET_FRAME))
+        self.assertEqual(
+            protocol.pack_rcsp(0x06, b"\x01", 0),
+            protocol.AUTH_RESET_FRAME,
+        )
+        other_0x06 = [
+            protocol.pack_rcsp(0x06, b"\x01", 1),
+            protocol.pack_rcsp(0x06, b"", 1),
+            protocol.pack_rcsp(0x06, b"\x02", 0),
+        ]
+        for frame in other_0x06:
+            with self.subTest(frame=frame.hex()):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
+                    protocol.validate_write_frame(frame)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+                if frame != protocol.pack_rcsp(0x06, b"\x02", 0):
+                    self.assertIn("0x06", str(ctx.exception))
 
     def test_allowed_remap_shapes(self):
         for key in protocol.REMAP_KEYS:
@@ -250,13 +288,6 @@ class TestValidateWriteFrame(unittest.TestCase):
         frame = protocol.encode_gaming(True)
         protocol.validate_write_frame(bytearray(frame))
         self.assertTrue(protocol.is_allowed_frame(bytearray(frame)))
-
-    def test_removed_0x03_opcode_is_refused(self):
-        frame = protocol.pack_rcsp(0x03, b"\xff\xff\xff\xff\x00", 1)
-        with self.assertRaises(protocol.FrameRefused) as ctx:
-            protocol.validate_write_frame(frame)
-        self.assertIn("0x03", str(ctx.exception))
-        self.assertFalse(protocol.is_allowed_frame(frame))
 
     def test_system_operation_0xc5_refused_with_clear_reason(self):
         for payload in (b"", b"\x01", b"\x02", b"\x01\x00"):
@@ -287,12 +318,14 @@ class TestValidateWriteFrame(unittest.TestCase):
 
     def test_refused_opcodes(self):
         for opcode in (
-            0x03, 0xC5, 0xE1, 0xE4, 0xE7, 0xE8, 0x06, 0x01, 0x0C, 0x29, 0x30, 0x55,
+            0xC5, 0xE1, 0xE4, 0xE7, 0xE8, 0x06, 0x01, 0x0C, 0x29, 0x30, 0x55,
         ):
             frame = protocol.pack_rcsp(opcode, b"", 1)
             with self.subTest(opcode=hex(opcode)):
-                with self.assertRaises(protocol.FrameRefused):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
                     protocol.validate_write_frame(frame)
+                if opcode == 0x06:
+                    self.assertIn("0x06", str(ctx.exception))
                 self.assertFalse(protocol.is_allowed_frame(frame))
 
     def test_refused_payloads(self):
@@ -349,6 +382,46 @@ class TestValidateWriteFrame(unittest.TestCase):
         with self.assertRaises(protocol.FrameRefused) as ctx:
             protocol.validate_write_frame(frame)
         self.assertIn("sequence 0", str(ctx.exception))
+
+
+class TestParseTargetBattery(unittest.TestCase):
+    GOLDEN_RESPONSE = "FEDCBA000300050001020149EF"
+    GOLDEN_COMMAND = bytes.fromhex("FEDCBAC003000401020149EF")
+
+    def test_command_layout_golden(self):
+        frame = protocol.pack_rcsp(0x03, bytes((2, 1, 73)), 1)
+        self.assertEqual(frame, self.GOLDEN_COMMAND)
+        self.assertEqual(protocol.parse_target_battery(frame), 73)
+
+    def test_response_layout_golden(self):
+        self.assertEqual(
+            protocol.parse_target_battery(bytes.fromhex(self.GOLDEN_RESPONSE)),
+            73,
+        )
+
+    def test_rejects_nonzero_status(self):
+        frame = bytes.fromhex("FEDCBA000300050101020149EF")
+        self.assertIsNone(protocol.parse_target_battery(frame))
+
+    def test_rejects_wrong_opcode(self):
+        frame = bytes.fromhex("FEDCBA000400050001020149EF")
+        self.assertIsNone(protocol.parse_target_battery(frame))
+
+    def test_rejects_no_tag_1(self):
+        frame = bytes.fromhex("FEDCBA000300050001020201EF")
+        self.assertIsNone(protocol.parse_target_battery(frame))
+
+    def test_rejects_out_of_range_battery(self):
+        frame = bytes.fromhex("FEDCBA000300050001020179EF")
+        self.assertIsNone(protocol.parse_target_battery(frame))
+
+    def test_malformed_tlv_breaks_cleanly(self):
+        truncated = bytes.fromhex("FEDCBA0003000400010301EF")
+        self.assertIsNone(protocol.parse_target_battery(truncated))
+        empty = protocol.pack_rcsp(0x03, b"", 1)
+        self.assertIsNone(protocol.parse_target_battery(empty))
+        not_a_frame = b"\x01\x02\x03"
+        self.assertIsNone(protocol.parse_target_battery(not_a_frame))
 
 
 if __name__ == "__main__":

@@ -44,6 +44,11 @@ MIN_WRITE_INTERVAL = 0.05
 QUERY_RETRY_DELAY = 0.2
 DEFAULT_TIMEOUT = 7.0
 DEFAULT_QUERY_ATTEMPTS = 2
+CCCD_POLL_TIMEOUT = 2.0
+CCCD_POLL_INTERVAL = 0.05
+NOTIFY_SETTLE = 0.2
+FOLLOW_UP_DELAY = 0.08
+AUTH_PROBE_SECONDS = 2.0
 
 
 class BleError(RuntimeError):
@@ -74,7 +79,9 @@ class Device:
         self.loop = None
         self._loop = None
         self._pending = None
-        self._sequence = 1
+        self._sequence = 0
+        self._probe_replies: list[bytes] = []
+        self._probe_active = False
         self._connected_by_us = False
         self._signal = None
         self._notify_fd: int | None = None
@@ -364,7 +371,8 @@ class Device:
         except Exception as error:
             self._debug(f"diagnostic report failed: {error}")
 
-    def _verify_cccd(self) -> bool | None:
+    def _poll_cccd(self, timeout: float | None = None) -> bool | None:
+        timeout = CCCD_POLL_TIMEOUT if timeout is None else timeout
         try:
             objects = self.manager.GetManagedObjects()
         except Exception as error:
@@ -374,23 +382,29 @@ class Device:
         if cccd_path is None:
             self._debug(f"notify: CCCD not found for {self.notify_path}")
             return None
-        try:
-            props_iface = dbus.Interface(
-                self.bus.get_object(BLUEZ, cccd_path), PROPERTIES
-            )
-            value = props_iface.Get(GATT_DESCRIPTOR, "Value")
-            raw = bytes(value)
-        except Exception as error:
-            self._debug(f"notify: CCCD {cccd_path} read failed: {error}")
-            return None
-        enabled = cccd_enabled(raw)
-        if enabled is True:
-            self._debug(f"notify: CCCD {cccd_path} = 01 00 (enabled)")
-        elif enabled is False:
+        polls = max(1, int(timeout / CCCD_POLL_INTERVAL))
+        raw = b""
+        enabled = None
+        for attempt in range(polls):
+            try:
+                iface = dbus.Interface(
+                    self.bus.get_object(BLUEZ, cccd_path), GATT_DESCRIPTOR
+                )
+                raw = bytes(iface.ReadValue({}))
+            except Exception as error:
+                self._debug(f"notify: CCCD {cccd_path} ReadValue failed: {error}")
+                return None
+            enabled = cccd_enabled(raw)
+            if enabled is True:
+                self._debug(f"notify: CCCD {cccd_path} = 01 00 (enabled)")
+                return True
+            if attempt + 1 < polls:
+                time.sleep(CCCD_POLL_INTERVAL)
+        if enabled is False:
             self._debug(f"notify: CCCD {cccd_path} = 00 00 (DISABLED)")
-        else:
-            self._debug(f"notify: CCCD {cccd_path} = {raw.hex(' ')} (unknown)")
-        return enabled
+            return False
+        self._debug(f"notify: CCCD {cccd_path} = {raw.hex(' ')} (unknown)")
+        return None
 
     def _notify_fd_reader(self, fd: int, path: str | None) -> None:
         while not self._notify_stop.is_set():
@@ -417,6 +431,15 @@ class Device:
             fd_num = getattr(fd, "take", lambda: fd)()
             self._debug(f"notify: AcquireNotify ok fd={fd_num} mtu={mtu}")
         except Exception as error:
+            if (
+                self._is_dbus_error(error, "InProgress")
+                or "InProgress" in str(error)
+            ):
+                self._debug(
+                    "notify: AcquireNotify InProgress (notify already active, "
+                    f"treated as subscribed): {error}"
+                )
+                return True
             self._debug(f"notify: AcquireNotify failed: {error}")
             return False
         self._notify_fd = fd_num
@@ -430,6 +453,30 @@ class Device:
         self._notify_thread = thread
         thread.start()
         return True
+
+    def _log_notify_mtu(self) -> None:
+        if not self.notify_path:
+            return
+        try:
+            props = dbus.Interface(
+                self.bus.get_object(BLUEZ, self.notify_path), PROPERTIES
+            )
+            mtu = props.Get(CHARACTERISTIC, "MTU")
+        except Exception as error:
+            self._debug(f"notify: MTU {self.notify_path} = unknown ({error})")
+            return
+        try:
+            value = int(mtu)
+        except (TypeError, ValueError) as error:
+            self._debug(f"notify: MTU {self.notify_path} = unknown ({error})")
+            return
+        if value <= 23:
+            self._debug(
+                f"notify: MTU {self.notify_path} = {value} "
+                f"(small: replies > {value - 3} bytes cannot fit in one notification)"
+            )
+        else:
+            self._debug(f"notify: MTU {self.notify_path} = {value}")
 
     def _start_notify(self) -> bool:
         started = False
@@ -454,10 +501,18 @@ class Device:
                 self._debug(f"notify: StartNotify() failed: {error}")
                 started = False
 
-        cccd = self._verify_cccd()
-        if started and cccd is True:
+        self._log_notify_mtu()
+        if started:
+            cccd = self._poll_cccd()
+            if cccd is not True:
+                self._debug(
+                    "notify: subscription active via StartNotify "
+                    f"(CCCD not confirmed: {cccd!r})"
+                )
+            time.sleep(NOTIFY_SETTLE)
             return True
         if self._acquire_notify():
+            time.sleep(NOTIFY_SETTLE)
             return True
         self._debug(
             "notify: no subscription (StartNotify and AcquireNotify both failed)"
@@ -519,6 +574,8 @@ class Device:
 
     def _handle_notification(self, path: str | None, data: bytes) -> None:
         self._log(f"notification: {path} hex={data.hex()}")
+        if self._probe_active:
+            self._probe_replies.append(bytes(data))
         if self.listen_mode:
             self._notification_count += 1
         if self._pending is None:
@@ -608,6 +665,7 @@ class Device:
         matcher,
         timeout: float | None = None,
         attempts: int = DEFAULT_QUERY_ATTEMPTS,
+        follow_up=None,
     ):
         if self.write_path is None:
             return None
@@ -615,6 +673,8 @@ class Device:
             return None
         wait = timeout if timeout is not None else self.timeout
         result = None
+        current_packet = packet
+        current_follow_up = follow_up
         for attempt in range(1, attempts + 1):
             self._pending = (matcher, None)
             loop = GLib.MainLoop()
@@ -633,7 +693,10 @@ class Device:
             )
             source_id = GLib.timeout_add(int(wait * 1000), on_timeout)
             try:
-                self._write(packet)
+                self._write(current_packet)
+                if current_follow_up is not None:
+                    time.sleep(FOLLOW_UP_DELAY)
+                    self._write(current_follow_up)
                 if self._pending[1] is None:
                     loop.run()
             finally:
@@ -648,9 +711,22 @@ class Device:
                 break
             if attempt < attempts:
                 time.sleep(QUERY_RETRY_DELAY)
+                if follow_up is not None:
+                    current_packet = self._with_sequence(
+                        packet, self._next_sequence()
+                    )
+                    current_follow_up = self._with_sequence(
+                        follow_up, self._next_sequence()
+                    )
         if result is None:
             self._debug("query: no matching notification before timeout")
         return result
+
+    @staticmethod
+    def _with_sequence(frame: bytes, sequence: int) -> bytes:
+        updated = bytearray(frame)
+        updated[7] = sequence & 0xFF
+        return bytes(updated)
 
     def anc(self, profile: str) -> bytes:
         packet = protocol.encode_anc(profile, self._next_sequence())
@@ -665,25 +741,24 @@ class Device:
     def battery(self, timeout: float | None = None) -> int | None:
         def matcher(data: bytes):
             frame = protocol.parse_frame(data)
-            if frame is None or frame.is_command:
+            if frame is None:
                 return None
-            if (
-                frame.opcode != protocol.OPCODE_GET_ADV_INFO
-                or frame.status != 0
-            ):
-                return None
-            info = protocol.parse_adv_info(data)
-            if info is None:
-                return None
-            return info.battery_level
+            if frame.opcode == protocol.OPCODE_GET_ADV_INFO:
+                if frame.is_command or frame.status != 0:
+                    return None
+                info = protocol.parse_adv_info(data)
+                if info is None or info.battery_level is None:
+                    return None
+                return info.battery_level
+            if frame.opcode == protocol.OPCODE_GET_TARGET_INFO:
+                return protocol.parse_target_battery(data)
+            return None
 
         result = None
         if self.write_path:
-            result = self._query(
-                protocol.encode_adv_info_request(self._next_sequence()),
-                matcher,
-                timeout,
-            )
+            first = protocol.encode_target_info_request(self._next_sequence())
+            follow = protocol.encode_adv_info_request(self._next_sequence())
+            result = self._query(first, matcher, timeout, follow_up=follow)
         if result is None and self.battery_path:
             try:
                 char = dbus.Interface(
@@ -727,7 +802,38 @@ class Device:
         )
         return result if result is not None else protocol.AdvInfo()
 
+    def auth_probe(self, seconds: float = AUTH_PROBE_SECONDS) -> int:
+        self._probe_replies = []
+        self._probe_active = True
+        try:
+            self._debug(
+                f"auth: writing reset frame {protocol.AUTH_RESET_FRAME.hex()}"
+            )
+            self._write(protocol.AUTH_RESET_FRAME)
+            self.listen(seconds)
+        finally:
+            self._probe_active = False
+        replies = self._probe_replies
+        if replies:
+            sizes = ", ".join(str(len(r)) for r in replies)
+            self._log(
+                f"auth: {len(replies)} reply(ies) in {seconds:.1f}s (bytes: {sizes})"
+            )
+            if any(len(r) == 17 for r in replies):
+                self._log(
+                    "auth: 17-byte reply seen — RcspAuth gate likely present"
+                )
+            else:
+                self._log(
+                    "auth: no 17-byte reply — no challenge/response answer"
+                )
+        else:
+            self._log(f"auth: no reply in {seconds:.1f}s")
+        return len(replies)
+
     def close(self) -> None:
+        self._probe_replies = []
+        self._probe_active = False
         self._notify_stop.set()
         thread = self._notify_thread
         self._notify_thread = None

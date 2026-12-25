@@ -10,10 +10,13 @@ from dataclasses import dataclass
 FRAME_START = b"\xfe\xdc\xba"
 FRAME_END = b"\xef"
 
+OPCODE_GET_TARGET_INFO = 0x03
 OPCODE_SET_ADV_INFO = 0xC0
 OPCODE_GET_ADV_INFO = 0xC1
 OPCODE_SYSTEM_OPERATION = 0xC5
 OPCODE_CUSTOM = 0xFF
+
+AUTH_RESET_FRAME = bytes.fromhex("fedcbac00600020001ef")
 
 ANC_PROFILES = {
     "deep": (1, 1, 2),
@@ -141,11 +144,17 @@ def encode_adv_info_request(sequence: int = 1, mask: int = 0xFFFFFFFF) -> bytes:
     )
 
 
+def encode_target_info_request(sequence: int = 1) -> bytes:
+    return pack_rcsp(OPCODE_GET_TARGET_INFO, b"\xff\xff\xff\xff\x00", sequence)
+
+
 def validate_write_frame(frame) -> None:
     """Refuse any frame not on the docs/PROTOCOL.md allowlist; raise FrameRefused."""
     if not isinstance(frame, (bytes, bytearray)):
         raise FrameRefused("frame must be bytes")
     frame = bytes(frame)
+    if frame == AUTH_RESET_FRAME:
+        return
     if len(frame) < 8:
         raise FrameRefused("frame too short (minimum 8 bytes)")
     if frame[:3] != FRAME_START:
@@ -216,6 +225,11 @@ def validate_write_frame(frame) -> None:
             "opcode 0xC5 SystemOperation frames are forbidden (includes "
             "RestoreSettings 01 and ClearPairedRecords 02)"
         )
+    elif opcode == OPCODE_GET_TARGET_INFO:
+        if payload != b"\xff\xff\xff\xff\x00":
+            raise FrameRefused(
+                f"opcode 0x03 payload {payload.hex()} is not the allowed GetTargetInfo request"
+            )
     else:
         raise FrameRefused(f"opcode 0x{opcode:02x} is not on the allowlist")
 
@@ -276,3 +290,30 @@ def parse_battery(data) -> int | None:
     if info is None:
         return None
     return info.battery_level
+
+
+def parse_target_battery(data) -> int | None:
+    """Read battery TLV (tag 1) from an opcode 0x03 reply; None if not one."""
+    frame = parse_frame(data)
+    if frame is None or frame.opcode != OPCODE_GET_TARGET_INFO:
+        return None
+    if not frame.is_command and frame.status != 0:
+        return None
+    payload = frame.payload
+    pointer = 0
+    while pointer < len(payload):
+        tag_length = payload[pointer]
+        if tag_length < 1:
+            break
+        end = pointer + 1 + tag_length
+        if end > len(payload):
+            break
+        tag = payload[pointer + 1]
+        value = payload[pointer + 2:end]
+        pointer = end
+        if tag == 1:
+            if value:
+                level = value[0]
+                return level if 0 <= level <= 100 else None
+            return None
+    return None

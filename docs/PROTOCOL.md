@@ -52,13 +52,17 @@ Request payload is a 32-bit big-endian mask: `FF FF FF FF` (0xFFFFFFFF) asks for
 
 | Opcode | Name | Direction | Payload used |
 |---|---|---|---|
+| `0x03` | GetTargetInfo | request / response | request exactly `FF FF FF FF 00`, sent before `0xC1`; response is a TLV list |
+| `0x06` | auth reset | request | only the exact frame `FE DC BA C0 06 00 02 00 01 EF`; diagnostic probe only |
 | `0xC0` | SetAdvInfo (write) | request | TLV(s): gaming `02 05 02\|01`, key remap `04 02 [key] [action] [function]` |
 | `0xC1` | GetAdvInfo (read) | request / response | request mask `FF FF FF FF` (0xFFFFFFFF = all types); response payload is the TLV list above |
 | `0xC5` | SystemOperation | request | **forbidden** — includes RestoreSettings `01` and ClearPairedRecords `02` |
 | `0xFF` | Custom | request | ANC `17 03 [mode] [scene] [level]`; SleepTimer `14 …` and EQ `20 …` **forbidden** |
 
-There is **no `0x03` opcode** in the confirmed protocol. `0x03` was an older reference
-assumption and is refused as unknown. Battery and work mode both come from `0xC1` GetAdvInfo.
+`0x03` GetTargetInfo is the app handshake: the OpenRCSP-SDK `PROTOCOL.md` (§8.1/§10.1) and both
+Python references send `0x03 FF FF FF FF 00` then `0xC1 FF FF FF FF` about 80 ms apart. The
+allowlist permits only that exact `0x03` payload. Battery parsing accepts either a `0xC1`
+GetAdvInfo reply (TLV type 0) or a `0x03` reply (TLV tag 1, older reference layout).
 
 ANC mode triples (mode, scene, level), with the transparency quirk `(3,1,0)` sent as `(3,2,0)`:
 
@@ -70,6 +74,12 @@ ANC mode triples (mode, scene, level), with the transparency quirk `(3,1,0)` sen
 | antiwind | 01 04 00 |
 | transparency | 03 01 04 |
 | off | 02 00 00 |
+
+### RcspAuth note
+
+OpenRCSP-SDK `PROTOCOL.md` §11.1 documents an RcspAuth exchange: JieLi firmware can drop every
+`FE DC BA` frame until the challenge/response exchange completes. `p10ctl auth-probe` only sends
+the reset frame and listens for 2 s; no auth crypto is implemented yet.
 
 ## Safety — hard limits
 
@@ -91,15 +101,18 @@ Only the frames below. Anything else raises before a D-Bus call is made.
 
 | Opcode | Allowed payload | Purpose |
 |---|---|---|
+| `0x03` | exactly `FF FF FF FF 00` | GetTargetInfo handshake request (sent before `0xC1`; response is a TLV list) |
+| `0x06` | only the exact frame `FE DC BA C0 06 00 02 00 01 EF` (sequence byte `00` is part of the fixed frame) | OpenRCSP-SDK RcspAuth reset frame; diagnostic `p10ctl auth-probe` only |
 | `0xC1` | exactly `FF FF FF FF` | GetAdvInfo read (all types: battery, name, key settings, work mode, language, …) |
 | `0xC0` | exactly `02 05 02` or `02 05 01` | SetAdvInfo gaming mode on / off |
 | `0xC0` | exactly `04 02 [key] [action] [function]` with key ∈ {3,5,7}, action ∈ {1,2,3,5}, function in 0..127 | button remapping (documented in the reference, not yet exposed by the CLI) |
 | `0xFF` | exactly `17 03 [m] [s] [l]` with `(m,s,l)` from the ANC table above | set ANC profile |
 
-There is no `0x03` row: that opcode does not exist in the confirmed protocol and is refused as
-unknown. To add an opcode or payload shape later: it needs a citation to a public reference
-capture, an exact payload rule, a refusal path for every other shape, and tests — before it can
-be sent.
+The `0x03` and `0x06` rows are narrow exceptions: `0x03` accepts exactly that one payload, and
+`0x06` is accepted only as the exact auth reset frame above (every other `0x06` frame and every
+sequence-0 frame is refused). To add an opcode or payload shape later: it needs a citation to a
+public reference capture, an exact payload rule, a refusal path for every other shape, and tests —
+before it can be sent.
 
 ### 3. Never send
 - Firmware update / DFU / OTA: `0xE1`–`0xE8`, OTA blocks, `0x01` XM data channel, file transfer
@@ -110,9 +123,9 @@ be sent.
 - `0xFF` SleepTimer subtype `0x14` (`20`), including `14 04 …` — timer `0` powers the headphones
   off; must stay forbidden.
 - `0xFF` EQ subtype `0x20` (`32`) — not exposed by this tool and refused.
-- Reboot / power off: `0xE7` (and `0x06` disconnect classic).
-- Any opcode not in the table in §2 — including reserved, unknown, or "probe" frames. There is
-  no `0x03` opcode and it is refused as unknown.
+- Reboot / power off: `0xE7`; opcode `0x06` is refused for every frame except the exact auth reset
+  frame in §2.
+- Any opcode not in the table in §2 — including reserved, unknown, or "probe" frames.
 - Any arbitrary or fuzzed payload, any payload longer than the documented shape, any packet
   built by hand outside `protocol.py`.
 - Writes to any characteristic other than the RCSP write characteristic.
@@ -151,8 +164,9 @@ be sent.
 - Depth118/Spigen-Audio-CTRL (MIT) — authoritative RCSP framing, opcode/TLV layout and response
   status/sequence split; confirmed against the official app HCI log + decompiled RCSP library.
 - SurajPa05/Spigen-Audio-CTRL-Linux (MIT) — older protocol reference (ANC/gaming/EQ/key frames,
-  BlueZ flow); its 0x03 battery opcode assumption is superseded by the confirmed protocol above.
+  BlueZ flow, `0x03` + `0xC1` handshake).
 - 0-Name-Alex/Spigen-Audio-CTRL-Windows (MIT) — bleak flow, UUID matching notes.
-- JieLi RCSP ecosystem: JieLi-Tech Android-JL_Bluetooth / Android-JL_OTA, OpenRCSP-SDK PROTOCOL.md
-  (SPP/RFCOMM ch1 + RcspAuth on other models), libboat, QCY JieLi notes.
+- JonyBepary/OpenRCSP-SDK — OpenRCSP-SDK `PROTOCOL.md` (§8.1/§10.1 GetTargetInfo handshake,
+  §11.1 RcspAuth reset/challenge/response).
+- JieLi RCSP ecosystem: JieLi-Tech Android-JL_Bluetooth / Android-JL_OTA, libboat, QCY JieLi notes.
 - BlueZ 5.88 source (device.c, bearer.c) and docs (org.bluez.Device, org.bluez.Bearer.LE).
