@@ -122,5 +122,107 @@ class TestParseHardwareInfo(unittest.TestCase):
         self.assertIsNone(info.gaming_mode)
 
 
+class TestValidateWriteFrame(unittest.TestCase):
+    def test_all_encoders_are_allowed(self):
+        frames = [
+            protocol.encode_battery_request(),
+            protocol.encode_hardware_request(),
+            protocol.encode_gaming(True),
+            protocol.encode_gaming(False),
+        ]
+        frames += [protocol.encode_anc(profile) for profile in protocol.ANC_PROFILES]
+        for frame in frames:
+            with self.subTest(frame=frame.hex()):
+                protocol.validate_write_frame(frame)
+                self.assertTrue(protocol.is_allowed_frame(frame))
+
+    def test_allowed_remap_shapes(self):
+        for key in protocol.REMAP_KEYS:
+            for action in protocol.REMAP_ACTIONS:
+                for function in (0, 10, protocol.REMAP_FUNCTION_MAX):
+                    frame = protocol.pack_rcsp(
+                        0xC0, bytes((0x04, 0x02, key, action, function)), 1
+                    )
+                    with self.subTest(key=key, action=action, function=function):
+                        protocol.validate_write_frame(frame)
+                        self.assertTrue(protocol.is_allowed_frame(frame))
+
+    def test_bytearray_copy_is_accepted(self):
+        frame = protocol.encode_gaming(True)
+        protocol.validate_write_frame(bytearray(frame))
+        self.assertTrue(protocol.is_allowed_frame(bytearray(frame)))
+
+    def test_refused_opcodes(self):
+        for opcode in (0xC5, 0xE1, 0xE4, 0xE7, 0xE8, 0x06, 0x01, 0x0C, 0x29, 0x30, 0x55):
+            frame = protocol.pack_rcsp(opcode, b"", 1)
+            with self.subTest(opcode=hex(opcode)):
+                with self.assertRaises(protocol.FrameRefused):
+                    protocol.validate_write_frame(frame)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_refused_payloads(self):
+        cases = [
+            (0x03, b"\xff\xff\xff\xff"),
+            (0x03, b"\xff\xff\xff\xff\x00\x00"),
+            (0x03, b"\x00\x00\x00\x00\x00"),
+            (0xC1, b"\xff\xff\xff"),
+            (0xC0, b"\x02\x05\x03"),
+            (0xC0, b"\x04\x02\x04\x01\x05"),
+            (0xC0, b"\x04\x02\x03\x04\x05"),
+            (0xC0, b"\x04\x02\x03\x01\x80"),
+            (0xC0, b"\x04\x02\x03\x01\x05\x00"),
+            (0xFF, b"\x17\x03\x01\x01\x03"),
+            (0xFF, b"\x17\x03\x03\x02\x00"),
+            (0xFF, b"\x17\x03\x01\x01"),
+        ]
+        for opcode, payload in cases:
+            frame = protocol.pack_rcsp(opcode, payload, 1)
+            with self.subTest(opcode=hex(opcode), payload=payload.hex()):
+                with self.assertRaises(protocol.FrameRefused):
+                    protocol.validate_write_frame(frame)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_eq_frame_refused_with_plain_reason(self):
+        frame = protocol.pack_rcsp(0xFF, b"\x20\x0c\x01\x00", 1)
+        with self.assertRaises(protocol.FrameRefused) as ctx:
+            protocol.validate_write_frame(frame)
+        self.assertIn("EQ", str(ctx.exception))
+        self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_malformed_frames_refused(self):
+        valid = protocol.encode_battery_request(1)
+        bad_length = bytearray(valid)
+        bad_length[6] ^= 0x01
+        bad_end = bytearray(valid)
+        bad_end[-1] = 0x00
+        bad_flags = bytearray(valid)
+        bad_flags[3] = 0x00
+        malformed = [
+            b"",
+            b"\xfe\xdc\xba",
+            b"\x01\x02\x03\x04\x05\x06\x07\x08",
+            bytes(bad_length),
+            bytes(bad_end),
+            bytes(bad_flags),
+            protocol.pack_rcsp(0x03, b"\xff\xff\xff\xff\x00", 0),
+        ]
+        for frame in malformed:
+            with self.subTest(frame=frame.hex()):
+                with self.assertRaises(protocol.FrameRefused):
+                    protocol.validate_write_frame(frame)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_non_bytes_refused(self):
+        with self.assertRaises(protocol.FrameRefused):
+            protocol.validate_write_frame("not bytes")
+        self.assertFalse(protocol.is_allowed_frame(None))
+
+    def test_sequence_zero_message(self):
+        frame = protocol.pack_rcsp(0x03, b"\xff\xff\xff\xff\x00", 0)
+        with self.assertRaises(protocol.FrameRefused) as ctx:
+            protocol.validate_write_frame(frame)
+        self.assertIn("sequence 0", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

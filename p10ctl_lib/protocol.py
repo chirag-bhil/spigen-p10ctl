@@ -23,6 +23,15 @@ ANC_PROFILES = {
     "off": (2, 0, 0),
 }
 
+ALLOWED_FLAGS = (0xC0, 0x80)
+REMAP_KEYS = frozenset((3, 5, 7))
+REMAP_ACTIONS = frozenset((1, 2, 3, 5))
+REMAP_FUNCTION_MAX = 127
+
+
+class FrameRefused(ValueError):
+    """Outgoing frame is not on the documented allowlist (docs/PROTOCOL.md)."""
+
 
 @dataclass
 class HardwareInfo:
@@ -70,6 +79,87 @@ def encode_battery_request(sequence: int = 1) -> bytes:
 
 def encode_hardware_request(sequence: int = 1) -> bytes:
     return pack_rcsp(OPCODE_HARDWARE, b"\xff\xff\xff\xff", sequence)
+
+
+def validate_write_frame(frame) -> None:
+    """Refuse any frame not on the docs/PROTOCOL.md allowlist; raise FrameRefused."""
+    if not isinstance(frame, (bytes, bytearray)):
+        raise FrameRefused("frame must be bytes")
+    frame = bytes(frame)
+    if len(frame) < 8:
+        raise FrameRefused("frame too short (minimum 8 bytes)")
+    if frame[:3] != FRAME_START:
+        raise FrameRefused("frame does not start with FE DC BA")
+    if frame[-1] != 0xEF:
+        raise FrameRefused("frame does not end with EF")
+
+    flags = frame[3]
+    opcode = frame[4]
+    length = int.from_bytes(frame[5:7], "big")
+    sequence = frame[7]
+    body = frame[7:-1]
+    payload = body[1:]
+
+    if length != len(body):
+        raise FrameRefused(
+            f"length field {length} does not match body length {len(body)}"
+        )
+    if flags not in ALLOWED_FLAGS:
+        raise FrameRefused(
+            f"flags 0x{flags:02x} is not an allowed command flag "
+            f"({'/'.join(f'0x{f:02x}' for f in ALLOWED_FLAGS)})"
+        )
+    if sequence == 0:
+        raise FrameRefused("sequence 0 is reserved")
+
+    if opcode == OPCODE_BATTERY:
+        if payload != b"\xff\xff\xff\xff\x00":
+            raise FrameRefused(
+                f"opcode 0x03 payload {payload.hex()} is not the allowed battery request"
+            )
+    elif opcode == OPCODE_HARDWARE:
+        if payload != b"\xff\xff\xff\xff":
+            raise FrameRefused(
+                f"opcode 0xC1 payload {payload.hex()} is not the allowed hardware request"
+            )
+    elif opcode == OPCODE_GAMING:
+        allowed_gaming = (b"\x02\x05\x02", b"\x02\x05\x01")
+        is_remap = (
+            len(payload) == 5
+            and payload[0] == 0x04
+            and payload[1] == 0x02
+            and payload[2] in REMAP_KEYS
+            and payload[3] in REMAP_ACTIONS
+            and payload[4] <= REMAP_FUNCTION_MAX
+        )
+        if payload not in allowed_gaming and not is_remap:
+            raise FrameRefused(
+                f"opcode 0xC0 payload {payload.hex()} is not an allowed gaming or remap frame"
+            )
+    elif opcode == OPCODE_ANC:
+        if payload[:1] == b"\x20":
+            raise FrameRefused("opcode 0xFF EQ frames are not exposed by this tool")
+        allowed_anc = frozenset(ANC_PROFILES.values())
+        if (
+            len(payload) != 5
+            or payload[0] != 0x17
+            or payload[1] != 0x03
+            or tuple(payload[2:5]) not in allowed_anc
+        ):
+            raise FrameRefused(
+                f"opcode 0xFF payload {payload.hex()} is not a documented ANC frame"
+            )
+    else:
+        raise FrameRefused(f"opcode 0x{opcode:02x} is not on the allowlist")
+
+
+def is_allowed_frame(frame) -> bool:
+    """True only if validate_write_frame(frame) does not raise."""
+    try:
+        validate_write_frame(frame)
+    except FrameRefused:
+        return False
+    return True
 
 
 def parse_battery(data: bytes) -> int | None:

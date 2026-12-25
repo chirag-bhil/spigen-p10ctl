@@ -1,6 +1,7 @@
 """BlueZ D-Bus BLE transport for the Spigen SA-HP P10."""
 
 import sys
+import threading
 import time
 
 import dbus
@@ -19,11 +20,14 @@ from .bluez import (
     DEVICE,
     OBJECT_MANAGER,
     PROPERTIES,
+    WRITE_FLAGS,
+    bearer_info,
     discover_characteristics,
     find_adapter,
     find_device_candidates,
     has_write_char,
     list_characteristics,
+    list_services,
     name_matches,
     uuid_matches,
 )
@@ -31,6 +35,7 @@ from .bluez import (
 SERVICES_TIMEOUT = 15.0
 SCAN_TIMEOUT = 10.0
 POLL_INTERVAL = 0.25
+MIN_WRITE_INTERVAL = 0.05
 
 
 class BleError(RuntimeError):
@@ -49,6 +54,9 @@ class Device:
         self.write_path = None
         self.notify_path = None
         self.battery_path = None
+        self.write_flags: tuple[str, ...] = ()
+        self._write_lock = threading.Lock()
+        self._last_write_at: float | None = None
         self.loop = None
         self._loop = None
         self._pending = None
@@ -83,6 +91,34 @@ class Device:
         except Exception:
             return props.get(key)
 
+    def _debug_gatt_tree(self, objects, path: str) -> None:
+        if not self.debug:
+            return
+        self._debug(f"GATT tree under {path}:")
+        services = list_services(objects, path)
+        service_paths = {svc_path for svc_path, _svc_uuid in services}
+        grouped: dict[str, list[tuple[str, str, list[str]]]] = {
+            svc_path: [] for svc_path in service_paths
+        }
+        ungrouped: list[tuple[str, str, list[str]]] = []
+        for char_path, uuid, flags in list_characteristics(objects, path):
+            parent = char_path.rsplit("/", 1)[0]
+            if parent in service_paths:
+                grouped[parent].append((char_path, uuid, flags))
+            else:
+                ungrouped.append((char_path, uuid, flags))
+        for svc_path, svc_uuid in services:
+            self._debug(f"  service {svc_path}: UUID={svc_uuid}")
+            for char_path, uuid, flags in grouped.get(svc_path, []):
+                self._debug(
+                    f"    characteristic {char_path}: UUID={uuid} Flags={flags}"
+                )
+        for char_path, uuid, flags in ungrouped:
+            self._debug(
+                f"  characteristic {char_path}: UUID={uuid} Flags={flags} "
+                "(no GattService1 object)"
+            )
+
     def _wait_services_resolved(self, props_iface, path: str) -> bool:
         polls = max(1, int(SERVICES_TIMEOUT / POLL_INTERVAL))
         for attempt in range(polls):
@@ -116,8 +152,13 @@ class Device:
             self.write_path = None
             self.notify_path = None
             self.battery_path = None
+            self.write_flags = ()
 
             try:
+                for iface, bearer_props in bearer_info(objects.get(path, {})):
+                    self._debug(
+                        f"{path}: {iface} {dict(sorted(bearer_props.items()))}"
+                    )
                 try:
                     # Device1.Connected can reflect Classic A2DP alone. Calling
                     # Connect() anyway lets BlueZ attach the missing BLE profile.
@@ -136,27 +177,44 @@ class Device:
                 self._debug(f"{path}: ServicesResolved={resolved}")
                 if not resolved:
                     self._connected_by_us = False
+                    self.write_flags = ()
                     continue
 
                 fresh_objects = self.manager.GetManagedObjects()
                 chars = discover_characteristics(fresh_objects, path)
+                self._debug_gatt_tree(fresh_objects, path)
+                for iface, bearer_props in bearer_info(fresh_objects.get(path, {})):
+                    self._debug(
+                        f"{path}: {iface} {dict(sorted(bearer_props.items()))}"
+                    )
                 self.write_path = chars.write_path
                 self.notify_path = chars.notify_path
                 self.battery_path = chars.battery_path
+                self.write_flags = chars.write_flags
+                self._debug(
+                    f"{path}: write candidates={chars.write_candidates} "
+                    f"notify candidates={chars.notify_candidates}"
+                )
+                self._debug(
+                    f"{path}: write characteristic {self.write_path or 'none'}"
+                )
+                self._debug(
+                    f"{path}: notify characteristic {self.notify_path or 'none'}"
+                )
                 if not self.write_path:
                     self._debug(f"{path}: no writable RCSP characteristic found")
                     self._connected_by_us = False
+                    self.write_flags = ()
                     continue
 
-                self._debug(f"{path}: write characteristic {self.write_path}")
-                if self.notify_path:
-                    self._start_notify()
                 self._signal = self.bus.add_signal_receiver(
                     self._on_properties_changed,
                     signal_name="PropertiesChanged",
                     dbus_interface=PROPERTIES,
                     path_keyword="path",
                 )
+                if self.notify_path:
+                    self._start_notify()
                 self._pending = None
                 return True
             except dbus.DBusException as error:
@@ -165,6 +223,7 @@ class Device:
                 self.write_path = None
                 self.notify_path = None
                 self.battery_path = None
+                self.write_flags = ()
                 continue
         return False
 
@@ -225,7 +284,7 @@ class Device:
                 self._debug("Device1 objects present:")
                 devices = sorted(
                     (
-                        (str(path), interfaces.get(DEVICE, {}))
+                        (str(path), interfaces)
                         for path, interfaces in objects.items()
                         if DEVICE in interfaces
                     ),
@@ -233,7 +292,8 @@ class Device:
                 )
                 if not devices:
                     self._debug("  (none)")
-                for path, props in devices:
+                for path, interfaces in devices:
+                    props = interfaces.get(DEVICE, {})
                     name = props.get("Name") or props.get("Alias") or ""
                     address = props.get("Address", "")
                     self._debug(
@@ -241,6 +301,12 @@ class Device:
                         f"Connected={props.get('Connected')} "
                         f"ServicesResolved={props.get('ServicesResolved')}"
                     )
+                    for iface, bearer_props in bearer_info(interfaces):
+                        self._debug(
+                            f"  bearer {iface}: {dict(sorted(bearer_props.items()))}"
+                        )
+                    for svc_path, svc_uuid in list_services(objects, path):
+                        self._debug(f"  service {svc_path}: UUID={svc_uuid}")
                     for char_path, uuid, flags in list_characteristics(objects, path):
                         self._debug(
                             f"    characteristic {char_path}: UUID={uuid} Flags={flags}"
@@ -263,6 +329,12 @@ class Device:
                         f"Connected={props.get('Connected')} "
                         f"ServicesResolved={props.get('ServicesResolved')}"
                     )
+                for iface, bearer_props in bearer_info(objects.get(path, {})):
+                    self._debug(
+                        f"  bearer {iface}: {dict(sorted(bearer_props.items()))}"
+                    )
+                for svc_path, svc_uuid in list_services(objects, path):
+                    self._debug(f"  service {svc_path}: UUID={svc_uuid}")
                 for char_path, uuid, flags in list_characteristics(objects, path):
                     self._debug(
                         f"  characteristic {char_path}: UUID={uuid} Flags={flags}"
@@ -308,39 +380,78 @@ class Device:
                 "no Spigen SA-HP P10 found — pair it once with bluetoothctl, or pass --address"
             )
         raise BleError(
-            "headphones connected but the RCSP write characteristic (ae01) was not found"
+            "headphones connected but the RCSP write characteristic (ae01) was not found "
+            "(the SA-HP P10-APP control endpoint only advertises while classic audio is "
+            "disconnected; see README)"
         )
 
     def _on_properties_changed(self, interface, changed, invalidated, path=None):
-        if interface == CHARACTERISTIC and path == self.notify_path and "Value" in changed:
-            data = bytes(changed["Value"])
-            if self._pending is not None:
-                matcher, _ = self._pending
-                value = matcher(data)
-                if value is not None:
-                    self._pending = (matcher, value)
-                    if self._loop is not None:
-                        self._loop.quit()
+        if interface != CHARACTERISTIC or "Value" not in changed:
+            return
+        data = bytes(changed["Value"])
+        self._debug(f"notification: {path} hex={data.hex()}")
+        if self._pending is None:
+            return
+        if self.notify_path is not None and path != self.notify_path:
+            return
+        matcher, _ = self._pending
+        value = matcher(data)
+        if value is not None:
+            self._pending = (matcher, value)
+            if self._loop is not None:
+                self._loop.quit()
 
     def _next_sequence(self) -> int:
         self._sequence = (self._sequence % 255) + 1
         return self._sequence
 
+    def _wait_for_write_slot(self) -> None:
+        if self._last_write_at is None:
+            return
+        remaining = MIN_WRITE_INTERVAL - (time.monotonic() - self._last_write_at)
+        if remaining > 0:
+            self._debug(f"rate limit: waiting {remaining:.3f}s before next write")
+            time.sleep(remaining)
+
     def _write(self, packet: bytes) -> None:
         try:
-            obj = self.bus.get_object(BLUEZ, self.write_path)
-            props = dbus.Interface(obj, PROPERTIES)
-            flags = {str(v) for v in props.Get(CHARACTERISTIC, "Flags")}
-            write_type = "command" if "write-without-response" in flags else "request"
-            characteristic = dbus.Interface(obj, CHARACTERISTIC)
-            characteristic.WriteValue(
-                dbus.ByteArray(packet), {"type": dbus.String(write_type)}
+            protocol.validate_write_frame(packet)
+        except protocol.FrameRefused as error:
+            raise BleError(f"refusing to write: {error}") from error
+        if self.write_path is None:
+            raise BleError("refusing to write: no RCSP write characteristic")
+        if not (set(self.write_flags) & WRITE_FLAGS):
+            raise BleError(
+                "refusing to write: RCSP write characteristic flags do not allow writing"
             )
-        except dbus.DBusException as error:
-            raise BleError(f"write failed: {error}") from error
+        if self.bus is None:
+            raise BleError("refusing to write: not connected")
+        with self._write_lock:
+            self._wait_for_write_slot()
+            try:
+                obj = self.bus.get_object(BLUEZ, self.write_path)
+                props = dbus.Interface(obj, PROPERTIES)
+                flags = {str(v) for v in props.Get(CHARACTERISTIC, "Flags")}
+                if not (flags & WRITE_FLAGS):
+                    raise BleError(
+                        "refusing to write: RCSP write characteristic is not writable"
+                    )
+                write_type = "command" if "write-without-response" in flags else "request"
+                self._debug(
+                    f"write: path={self.write_path} type={write_type} hex={packet.hex()}"
+                )
+                characteristic = dbus.Interface(obj, CHARACTERISTIC)
+                self._last_write_at = time.monotonic()
+                characteristic.WriteValue(
+                    dbus.ByteArray(packet), {"type": dbus.String(write_type)}
+                )
+            except dbus.DBusException as error:
+                raise BleError(f"write failed: {error}") from error
 
     def _query(self, packet: bytes, matcher, timeout: float | None = None):
-        if self.notify_path is None:
+        if self.write_path is None:
+            return None
+        if self.notify_path is None and not self.debug:
             return None
         self._pending = (matcher, None)
         loop = GLib.MainLoop()
@@ -354,6 +465,9 @@ class Device:
             return False
 
         wait = timeout if timeout is not None else self.timeout
+        self._debug(
+            f"query: waiting up to {wait:.1f}s (notify={self.notify_path or 'none'})"
+        )
         source_id = GLib.timeout_add(int(wait * 1000), on_timeout)
         try:
             self._write(packet)
@@ -366,7 +480,10 @@ class Device:
                 except Exception:
                     pass
             self._loop = None
-        return self._pending[1]
+        result = self._pending[1]
+        if result is None:
+            self._debug("query: no matching notification before timeout")
+        return result
 
     def anc(self, profile: str) -> bytes:
         packet = protocol.encode_anc(profile, self._next_sequence())
@@ -380,7 +497,7 @@ class Device:
 
     def battery(self, timeout: float | None = None) -> int | None:
         result = None
-        if self.notify_path:
+        if self.write_path:
             result = self._query(
                 protocol.encode_battery_request(self._next_sequence()),
                 protocol.parse_battery,
@@ -450,6 +567,8 @@ class Device:
         self.notify_path = None
         self.write_path = None
         self.battery_path = None
+        self.write_flags = ()
+        self._last_write_at = None
         self.device_path = None
         self.device_props = None
         self._pending = None

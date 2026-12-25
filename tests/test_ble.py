@@ -3,6 +3,7 @@
 import contextlib
 import io
 import sys
+import threading
 import types
 import unittest
 from unittest import mock
@@ -41,6 +42,7 @@ class FakeBus:
         self.connected_override = {}
         self.on_connect = None
         self.on_start_discovery = None
+        self.on_write = None
         self.get_hook = None
         self.signal_receivers = []
 
@@ -131,6 +133,8 @@ class FakeInterface:
         self._log("StopNotify")
 
     def WriteValue(self, value, options):
+        if self.bus.on_write is not None:
+            self.bus.on_write(self.path, bytes(value), dict(options))
         self._log("WriteValue", bytes(value), dict(options))
 
     def ReadValue(self, options):
@@ -211,9 +215,31 @@ def device(path, connected=True, resolved=True, name="Spigen SA-HP P10", address
     }
 
 
-def characteristic(base, index, uuid, flags):
-    path = f"{base}/service000{index}/char000{index}"
-    return {path: {bluez.CHARACTERISTIC: {"UUID": uuid, "Flags": list(flags)}}}
+SERVICE_RCSP_UUID = bluez.SERVICE_RCSP_UUID
+SERVICE_JIELI_UUID = bluez.SERVICE_JIELI_UUID
+RCSP_WRITE = bluez.CHAR_RCSP_WRITE_UUID
+RCSP_NOTIFY = bluez.CHAR_RCSP_NOTIFY_UUID
+
+
+def _default_service_uuid(uuid):
+    if uuid in (AE01, AE02):
+        return SERVICE_JIELI_UUID
+    if uuid in (RCSP_WRITE, RCSP_NOTIFY):
+        return SERVICE_RCSP_UUID
+    if uuid == BATTERY_UUID:
+        return "0000180f-0000-1000-8000-00805f9b34fb"
+    return SERVICE_JIELI_UUID
+
+
+def characteristic(base, index, uuid, flags, service_uuid=None):
+    if service_uuid is None:
+        service_uuid = _default_service_uuid(uuid)
+    service_path = f"{base}/service000{index}"
+    path = f"{service_path}/char000{index}"
+    return {
+        service_path: {bluez.SERVICE: {"UUID": service_uuid}},
+        path: {bluez.CHARACTERISTIC: {"UUID": uuid, "Flags": list(flags)}},
+    }
 
 
 def tree(*parts):
@@ -233,7 +259,7 @@ class TestBleOpen(unittest.TestCase):
         self.bus = FakeBus(self.objects)
         _state["bus"] = self.bus
         self.sleep_patch = mock.patch.object(ble.time, "sleep", return_value=None)
-        self.sleep_patch.start()
+        self.sleep_mock = self.sleep_patch.start()
         ble.SERVICES_TIMEOUT = 0.5
         ble.SCAN_TIMEOUT = 0.25
         ble.POLL_INTERVAL = 0.05
@@ -479,6 +505,372 @@ class TestBleOpen(unittest.TestCase):
         self.assertTrue(dev._connected_by_us)
         dev.close()
         self.assertEqual(len(self.bus.find(bluez.DEVICE, A2DP, "Disconnect")), 1)
+
+    def test_debug_output_includes_gatt_tree_and_chosen_characteristics(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
+            self.assertIn(f"GATT tree under {A2DP}:", report)
+            self.assertIn(
+                f"  service {A2DP}/service0000: UUID={SERVICE_JIELI_UUID}", report
+            )
+            self.assertIn(
+                f"    characteristic {A2DP}/service0000/char0000: UUID={AE01} "
+                "Flags=['write']",
+                report,
+            )
+            self.assertIn(f"write characteristic {dev.write_path}", report)
+            self.assertIn(f"notify characteristic {dev.notify_path}", report)
+        finally:
+            dev.close()
+
+    def test_debug_output_reports_notify_none(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            self.assertIn("notify characteristic none", err.getvalue())
+        finally:
+            dev.close()
+
+    def test_debug_gatt_tree_marks_orphan_characteristic(self):
+        orphan_path = f"{A2DP}/service0009/char0009"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            {orphan_path: {bluez.CHARACTERISTIC: {"UUID": AE02, "Flags": ["notify"]}}},
+        )
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev._debug_gatt_tree(self.objects, A2DP)
+        report = err.getvalue()
+        self.assertIn(
+            f"  characteristic {orphan_path}: UUID={AE02} Flags=['notify'] "
+            "(no GattService1 object)",
+            report,
+        )
+
+    def test_app_endpoint_chosen_before_classic(self):
+        app = "/org/bluez/hci0/dev_22_22_22_22_22_22"
+        self._add(
+            device(
+                A2DP,
+                connected=True,
+                name="Spigen SA-HP P10",
+                address="AA:BB:CC:DD:EE:FF",
+            ),
+            device(
+                app,
+                connected=False,
+                name="SA-HP P10-APP",
+                address="11:22:33:44:55:66",
+            ),
+            characteristic(app, 0, RCSP_WRITE, ["write"]),
+            characteristic(app, 1, RCSP_NOTIFY, ["notify"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            self.assertEqual(dev.device_path, app)
+            self.assertEqual(dev.write_path, f"{app}/service0000/char0000")
+            self.assertEqual(
+                len(self.bus.find(bluez.DEVICE, app, "Connect")), 1
+            )
+            self.assertEqual(self.bus.find(bluez.DEVICE, A2DP, "Connect"), [])
+        finally:
+            dev.close()
+
+    def test_address_filters_app_and_classic(self):
+        app = "/org/bluez/hci0/dev_22_22_22_22_22_22"
+        self._add(
+            device(
+                A2DP,
+                connected=True,
+                name="Spigen SA-HP P10",
+                address="AA:BB:CC:DD:EE:FF",
+            ),
+            device(
+                app,
+                connected=False,
+                name="SA-HP P10-APP",
+                address="11:22:33:44:55:66",
+            ),
+            characteristic(app, 0, RCSP_WRITE, ["write"]),
+            characteristic(app, 1, RCSP_NOTIFY, ["notify"]),
+        )
+        dev = ble.Device(address="11:22:33:44:55:66")
+        dev.open()
+        try:
+            self.assertEqual(dev.device_path, app)
+            self.assertTrue(self.bus.find(bluez.DEVICE, app, "Connect"))
+        finally:
+            dev.close()
+        self.bus.calls.clear()
+        classic = ble.Device(address="AA:BB:CC:DD:EE:FF")
+        with self.assertRaises(ble.BleError):
+            classic.open()
+        self.assertEqual(self.bus.find(bluez.DEVICE, app, "Connect"), [])
+        self.assertTrue(self.bus.find(bluez.DEVICE, A2DP, "Connect"))
+
+    def test_debug_logs_bearer_state(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        self.objects[A2DP][bluez.BEARER_LE] = {
+            "Connected": False,
+            "Path": "/org/bluez/hci0",
+        }
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            report = err.getvalue()
+            self.assertIn(f"{A2DP}: {bluez.BEARER_LE} ", report)
+            self.assertIn("Connected", report)
+        finally:
+            dev.close()
+
+    def test_write_refuses_forbidden_frames_with_no_dbus_calls(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            self.bus.calls.clear()
+            forbidden = [
+                ble.protocol.pack_rcsp(0xE1, b"", 1),
+                ble.protocol.pack_rcsp(0xC5, b"\x01", 1),
+                ble.protocol.pack_rcsp(0xE7, b"", 1),
+                ble.protocol.pack_rcsp(0x06, b"", 1),
+                ble.protocol.pack_rcsp(0x01, b"", 1),
+                ble.protocol.pack_rcsp(0x30, b"", 1),
+                b"arbitrary bytes",
+                ble.protocol.encode_gaming(True)[:-2],
+            ]
+            for packet in forbidden:
+                with self.subTest(packet=packet.hex()):
+                    with self.assertRaises(ble.BleError):
+                        dev._write(packet)
+                    self.assertEqual(self.bus.calls, [])
+        finally:
+            dev.close()
+
+    def test_write_sends_documented_frames_with_request_type(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            self.sleep_mock.reset_mock()
+            frames = [
+                ble.protocol.encode_battery_request(1),
+                ble.protocol.encode_hardware_request(1),
+                ble.protocol.encode_gaming(True, 1),
+                ble.protocol.encode_gaming(False, 1),
+                ble.protocol.encode_anc("deep", 1),
+            ]
+            for frame in frames:
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    dev._write(frame)
+                self.assertIn(
+                    f"write: path={dev.write_path} type=request hex={frame.hex()}",
+                    err.getvalue(),
+                )
+            calls = self.bus.find(bluez.CHARACTERISTIC, dev.write_path, "WriteValue")
+            self.assertEqual(len(calls), len(frames))
+            self.assertEqual([call[3] for call in calls], frames)
+        finally:
+            dev.close()
+
+    def test_write_uses_command_type_for_write_without_response(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write-without-response"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            frame = ble.protocol.encode_gaming(True, 1)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                dev._write(frame)
+            self.assertIn(
+                f"write: path={dev.write_path} type=command hex={frame.hex()}",
+                err.getvalue(),
+            )
+            calls = self.bus.find(bluez.CHARACTERISTIC, dev.write_path, "WriteValue")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][4], {"type": "command"})
+        finally:
+            dev.close()
+
+    def test_write_rate_limit(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            self.sleep_mock.reset_mock()
+            dev._write(ble.protocol.encode_gaming(True, 1))
+            dev._write(ble.protocol.encode_gaming(False, 2))
+            self.assertTrue(self.sleep_mock.called)
+            self.assertGreaterEqual(self.sleep_mock.call_args[0][0], 0.049)
+        finally:
+            dev.close()
+
+    def test_write_serializes_and_holds_lock_during_dbus_write(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            entered = threading.Event()
+            release = threading.Event()
+            lock_held = []
+            errors = []
+
+            def on_write(path, value, options):
+                acquired = dev._write_lock.acquire(blocking=False)
+                lock_held.append(not acquired)
+                if acquired:
+                    dev._write_lock.release()
+                entered.set()
+                release.wait(2)
+
+            self.bus.on_write = on_write
+
+            def first():
+                try:
+                    dev._write(ble.protocol.encode_gaming(True, 1))
+                except Exception as error:  # pragma: no cover - diagnostic
+                    errors.append(error)
+
+            finished_second = threading.Event()
+
+            def second():
+                try:
+                    dev._write(ble.protocol.encode_gaming(False, 2))
+                except Exception as error:  # pragma: no cover - diagnostic
+                    errors.append(error)
+                finally:
+                    finished_second.set()
+
+            t1 = threading.Thread(target=first)
+            t1.start()
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(lock_held, [True])
+            t2 = threading.Thread(target=second)
+            t2.start()
+            self.assertFalse(finished_second.wait(0.1))
+            calls = self.bus.find(bluez.CHARACTERISTIC, dev.write_path, "WriteValue")
+            self.assertEqual(calls, [])
+            release.set()
+            t1.join(2)
+            t2.join(2)
+            self.assertFalse(t1.is_alive())
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(errors, [])
+            calls = self.bus.find(bluez.CHARACTERISTIC, dev.write_path, "WriteValue")
+            self.assertEqual(len(calls), 2)
+        finally:
+            dev.close()
+
+    def test_write_with_no_write_path_refuses_without_dbus_call(self):
+        dev = ble.Device()
+        dev.bus = self.bus
+        dev.write_flags = ("write",)
+        self.bus.calls.clear()
+        with self.assertRaises(ble.BleError):
+            dev._write(ble.protocol.encode_gaming(True, 1))
+        self.assertEqual(self.bus.calls, [])
+
+    def test_notification_debug_and_pending_match(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        other_path = f"{A2DP}/service0000/char0000"
+        dev = ble.Device(debug=True)
+        dev.notify_path = notify_path
+        loop = mock.Mock()
+        dev._loop = loop
+        response = ble.protocol.pack_rcsp(0x03, bytes((2, 1, 73)), 1)
+        dev._pending = (ble.protocol.parse_battery, None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            dev._on_properties_changed(
+                bluez.CHARACTERISTIC, {"Value": b"\x01\x02"}, [], path=other_path
+            )
+            dev._on_properties_changed(
+                bluez.CHARACTERISTIC, {"Value": response}, [], path=notify_path
+            )
+        report = err.getvalue()
+        self.assertIn(f"notification: {notify_path} hex={response.hex()}", report)
+        self.assertIn(f"notification: {other_path} hex=0102", report)
+        self.assertEqual(dev._pending[1], 73)
+        self.assertTrue(loop.quit.called)
+
+    def test_battery_without_notify_writes_only_under_debug(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev_debug = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev_debug.open()
+        try:
+            self.bus.calls.clear()
+            with contextlib.redirect_stderr(io.StringIO()):
+                dev_debug.battery()
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev_debug.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                calls[0][3],
+                ble.protocol.encode_battery_request(dev_debug._sequence),
+            )
+        finally:
+            dev_debug.close()
+
+        self.bus.calls.clear()
+        dev_quiet = ble.Device(debug=False)
+        dev_quiet.open()
+        try:
+            self.bus.calls.clear()
+            dev_quiet.battery()
+            self.assertEqual(
+                self.bus.find(
+                    bluez.CHARACTERISTIC, dev_quiet.write_path, "WriteValue"
+                ),
+                [],
+            )
+        finally:
+            dev_quiet.close()
 
 
 if __name__ == "__main__":

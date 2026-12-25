@@ -38,6 +38,19 @@ sudo systemctl enable --now bluetooth.service
 
 Pair the headphones once with `bluetoothctl` before using `p10ctl`.
 
+## Endpoints: classic audio vs BLE control
+
+The headphones expose two Bluetooth endpoints:
+
+- **Classic audio** — `Spigen SA-HP P10`, BR/EDR only, with no GATT control service.
+- **BLE control** — `SA-HP P10-APP`, with its own address (for example `84:AC:60:15:CF:BD`).
+  `p10ctl` talks to this APP endpoint.
+
+The APP endpoint only advertises while classic audio is disconnected. Once BlueZ has seen it,
+`bluetoothctl connect <APP address>` attaches the LE bearer, and both links can be connected at
+the same time. `--address` takes the APP (BLE) address. Without `--address`, any device whose name
+contains `SA-HP` or `P10` is a candidate, and the APP endpoint is tried first.
+
 ## Usage
 
 From a checkout:
@@ -62,11 +75,21 @@ From a checkout:
 
 Pass `--address AA:BB:CC:DD:EE:FF` to select a specific headphone and `--timeout SECONDS` to
 change the BLE response timeout (default 3 seconds).
-Add `--debug` to print BlueZ discovery progress and a diagnostic report when the control endpoint is not found.
+Add `--debug` to print BlueZ discovery progress and, when something fails, a diagnostic report.
+It also prints every GATT service and characteristic (UUID + Flags), the chosen write/notify
+characteristic, the hex of each written frame (with its write type), and the hex of every
+notification received.
 
 ANC is write-only: the headphones do not report the active profile, so `status` shows it as
 unknown. Battery level and gaming mode are read from the device. Run as your normal user, not with
 `sudo`.
+
+## Safety
+
+Writes are limited to the documented RCSP frames by an allowlist in code: unknown opcodes and
+arbitrary payloads are refused before any D-Bus call. Writes are rate-limited (at least 50 ms
+apart, one in flight at a time), and read-only commands never write. See
+[docs/PROTOCOL.md](docs/PROTOCOL.md) for the full protocol and hard limits.
 
 ## Tests
 

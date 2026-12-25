@@ -7,14 +7,35 @@ OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 ADAPTER = "org.bluez.Adapter1"
 DEVICE = "org.bluez.Device1"
+SERVICE = "org.bluez.GattService1"
 CHARACTERISTIC = "org.bluez.GattCharacteristic1"
 BATTERY = "org.bluez.Battery1"
+BEARER_LE = "org.bluez.Bearer.LE1"
+BEARER_BREDR = "org.bluez.Bearer.BREDR1"
+
+BASE_UUID_SUFFIX = "-0000-1000-8000-00805f9b34fb"
+
+SERVICE_RCSP_UUID = "0000a002-0000-1000-8000-00805f9b34fb"
+SERVICE_JIELI_UUID = "0000ae00-0000-1000-8000-00805f9b34fb"
 
 CHAR_WRITE_UUID = "0000ae01-0000-1000-8000-00805f9b34fb"
 CHAR_NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"
 CHAR_BATTERY_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
+CHAR_RCSP_WRITE_UUID = "00000001-0000-1000-8000-00805f9b34fb"
+CHAR_RCSP_NOTIFY_UUID = "00000002-0000-1000-8000-00805f9b34fb"
+
+WRITE_PAIRS = (
+    (SERVICE_RCSP_UUID, CHAR_RCSP_WRITE_UUID),
+    (SERVICE_JIELI_UUID, CHAR_WRITE_UUID),
+)
+NOTIFY_PAIRS = (
+    (SERVICE_RCSP_UUID, CHAR_RCSP_NOTIFY_UUID),
+    (SERVICE_JIELI_UUID, CHAR_NOTIFY_UUID),
+)
 
 WRITE_FLAGS = frozenset(("write", "write-without-response"))
+
+_HEX_DIGITS = frozenset("0123456789abcdef")
 
 
 class Characteristics(NamedTuple):
@@ -23,18 +44,36 @@ class Characteristics(NamedTuple):
     battery_path: str | None
     write_candidates: list[str]
     notify_candidates: list[str]
+    write_flags: tuple[str, ...] = ()
+
+
+def _expand_uuid(text: str) -> str:
+    text = str(text).strip().lower()
+    if len(text) == 4 and all(ch in _HEX_DIGITS for ch in text):
+        return "0000" + text + BASE_UUID_SUFFIX
+    if len(text) == 8 and all(ch in _HEX_DIGITS for ch in text):
+        return text + BASE_UUID_SUFFIX
+    return text
 
 
 def uuid_matches(uuid: str, short: str) -> bool:
-    uuid = str(uuid).lower()
-    short = str(short).lower()
-    return uuid.startswith(f"0000{short}-") or uuid == short or short in uuid.split("-")[0]
+    return _expand_uuid(uuid) == _expand_uuid(short)
 
 
 def name_matches(props) -> bool:
     for key in ("Name", "Alias"):
         value = str(props.get(key, "")).upper()
         if "SPIGEN" in value or "SA-HP" in value or "P10" in value:
+            return True
+    return False
+
+
+def is_app_endpoint(props) -> bool:
+    for key in ("Name", "Alias"):
+        value = str(props.get(key, "")).upper()
+        if "-APP" in value and (
+            "SA-HP" in value or "P10" in value or "SPIGEN" in value
+        ):
             return True
     return False
 
@@ -46,23 +85,52 @@ def find_adapter(objects) -> str | None:
     return None
 
 
+def _service_uuid_for(objects, char_path: str) -> str | None:
+    parent = char_path.rsplit("/", 1)[0]
+    parent_interfaces = objects.get(parent)
+    if parent_interfaces is None:
+        return None
+    service = parent_interfaces.get(SERVICE)
+    if not service:
+        return None
+    uuid = service.get("UUID")
+    if uuid is None:
+        return None
+    return str(uuid)
+
+
+def _pair_match(objects, path: str, char_uuid: str, pairs) -> int | None:
+    """Return rank (0 for a002, 1 for ae00) when both char and parent service match."""
+    service_uuid = _service_uuid_for(objects, path)
+    if service_uuid is None:
+        return None
+    for rank, (service_pair, char_pair) in enumerate(pairs):
+        if uuid_matches(service_uuid, service_pair) and uuid_matches(char_uuid, char_pair):
+            return rank
+    return None
+
+
 def has_write_char(objects, device_path: str) -> bool:
     prefix = device_path + "/"
     for path, interfaces in objects.items():
-        if not str(path).startswith(prefix):
+        path = str(path)
+        if not path.startswith(prefix):
             continue
         char = interfaces.get(CHARACTERISTIC)
         if not char:
             continue
         uuid = str(char.get("UUID", ""))
         flags = {str(v) for v in char.get("Flags", [])}
-        if (uuid_matches(uuid, "ae01") or uuid_matches(uuid, "0001")) and flags & WRITE_FLAGS:
+        if (
+            _pair_match(objects, path, uuid, WRITE_PAIRS) is not None
+            and flags & WRITE_FLAGS
+        ):
             return True
     return False
 
 
 def find_device_candidates(objects, address: str | None = None) -> list[tuple[str, dict]]:
-    """Return matching Device1 objects ranked by (has write char, Connected)."""
+    """Return matching Device1 objects ranked by write char, APP endpoint, Connected."""
     candidates = []
     for path, interfaces in objects.items():
         props = interfaces.get(DEVICE)
@@ -74,7 +142,11 @@ def find_device_candidates(objects, address: str | None = None) -> list[tuple[st
         elif not name_matches(props):
             continue
         path = str(path)
-        rank = (has_write_char(objects, path), bool(props.get("Connected", False)))
+        rank = (
+            has_write_char(objects, path),
+            is_app_endpoint(props),
+            bool(props.get("Connected", False)),
+        )
         candidates.append((rank, path, props))
 
     candidates.sort(key=lambda item: item[0], reverse=True)
@@ -86,7 +158,8 @@ def discover_characteristics(objects, device_path: str) -> Characteristics:
     prefix = device_path + "/"
     write_candidates: list[tuple[int, str]] = []
     notify_candidates: list[tuple[int, str]] = []
-    battery_path = None
+    char_flags: dict[str, tuple[str, ...]] = {}
+    battery_paths: list[str] = []
 
     for path, interfaces in objects.items():
         path = str(path)
@@ -95,24 +168,32 @@ def discover_characteristics(objects, device_path: str) -> Characteristics:
         char = interfaces.get(CHARACTERISTIC)
         if not char:
             continue
-        uuid = str(char.get("UUID", "")).lower()
+        uuid = str(char.get("UUID", ""))
         flags = {str(v) for v in char.get("Flags", [])}
+        char_flags[path] = tuple(sorted(flags))
 
-        if (uuid_matches(uuid, "ae01") or uuid_matches(uuid, "0001")) and flags & WRITE_FLAGS:
-            write_candidates.append((0 if uuid_matches(uuid, "ae01") else 1, path))
-        if (uuid_matches(uuid, "ae02") or uuid_matches(uuid, "0002")) and "notify" in flags:
-            notify_candidates.append((0 if uuid_matches(uuid, "ae02") else 1, path))
-        if uuid_matches(uuid, "2a19") and battery_path is None:
-            battery_path = path
+        write_rank = _pair_match(objects, path, uuid, WRITE_PAIRS)
+        if write_rank is not None and flags & WRITE_FLAGS:
+            write_candidates.append((write_rank, path))
+        notify_rank = _pair_match(objects, path, uuid, NOTIFY_PAIRS)
+        if notify_rank is not None and "notify" in flags:
+            notify_candidates.append((notify_rank, path))
+        if uuid_matches(uuid, CHAR_BATTERY_UUID):
+            battery_paths.append(path)
 
     write_candidates.sort()
     notify_candidates.sort()
+    battery_paths.sort()
+
+    write_path = write_candidates[0][1] if len(write_candidates) == 1 else None
+    notify_path = notify_candidates[0][1] if len(notify_candidates) == 1 else None
     return Characteristics(
-        write_path=write_candidates[0][1] if write_candidates else None,
-        notify_path=notify_candidates[0][1] if notify_candidates else None,
-        battery_path=battery_path,
+        write_path=write_path,
+        notify_path=notify_path,
+        battery_path=battery_paths[0] if battery_paths else None,
         write_candidates=[path for _rank, path in write_candidates],
         notify_candidates=[path for _rank, path in notify_candidates],
+        write_flags=char_flags[write_path] if write_path is not None else (),
     )
 
 
@@ -131,4 +212,30 @@ def list_characteristics(objects, device_path: str) -> list[tuple[str, str, list
             (path, str(char.get("UUID", "")), sorted(str(v) for v in char.get("Flags", [])))
         )
     result.sort(key=lambda item: item[0])
+    return result
+
+
+def list_services(objects, device_path: str) -> list[tuple[str, str]]:
+    """Return (path, UUID) for every GattService1 under a device, sorted by path."""
+    prefix = device_path + "/"
+    result = []
+    for path, interfaces in objects.items():
+        path = str(path)
+        if not path.startswith(prefix):
+            continue
+        service = interfaces.get(SERVICE)
+        if not service:
+            continue
+        result.append((path, str(service.get("UUID", ""))))
+    result.sort(key=lambda item: item[0])
+    return result
+
+
+def bearer_info(interfaces) -> list[tuple[str, dict]]:
+    """Return (interface, props) for the LE and BR/EDR bearers present on a device."""
+    result = []
+    for iface in (BEARER_LE, BEARER_BREDR):
+        props = interfaces.get(iface)
+        if props is not None:
+            result.append((iface, dict(props)))
     return result
