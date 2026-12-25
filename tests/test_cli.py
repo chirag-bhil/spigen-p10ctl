@@ -1,0 +1,127 @@
+import contextlib
+import io
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+from p10ctl_lib import cli, protocol
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+LAUNCHER = REPO_ROOT / "p10ctl"
+
+
+class FakeDevice:
+    def __init__(self, address=None, timeout=None, battery=73, hardware=None):
+        self.address = address
+        self.timeout = timeout
+        self.battery_level = battery
+        self.hardware_info = hardware or protocol.HardwareInfo(gaming_mode=True)
+        self.calls = []
+        self.opened = False
+        self.closed = False
+
+    def open(self):
+        self.opened = True
+        self.calls.append(("open",))
+
+    def close(self):
+        self.closed = True
+        self.calls.append(("close",))
+
+    def anc(self, profile):
+        self.calls.append(("anc", profile))
+
+    def gaming(self, enabled):
+        self.calls.append(("gaming", enabled))
+
+    def battery(self, timeout=None):
+        self.calls.append(("battery",))
+        return self.battery_level
+
+    def hardware(self, timeout=None):
+        self.calls.append(("hardware",))
+        return self.hardware_info
+
+
+def run_main(argv, device):
+    def factory(address, timeout):
+        return device
+
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main(argv, device_factory=factory)
+    return code, out.getvalue(), err.getvalue()
+
+
+class TestCli(unittest.TestCase):
+    def test_help_subprocess(self):
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        for name in ("anc", "battery", "gaming", "status"):
+            self.assertIn(name, result.stdout)
+
+    def test_anc(self):
+        device = FakeDevice()
+        code, out, _err = run_main(["anc", "deep"], device)
+        self.assertEqual(code, 0)
+        self.assertIn(("anc", "deep"), device.calls)
+        self.assertTrue(device.closed)
+        self.assertIn("deep", out)
+
+    def test_gaming_on(self):
+        device = FakeDevice()
+        code, out, _err = run_main(["gaming", "on"], device)
+        self.assertEqual(code, 0)
+        self.assertIn(("gaming", True), device.calls)
+        self.assertTrue(device.closed)
+        self.assertIn("Gaming mode on", out)
+
+    def test_battery_known(self):
+        device = FakeDevice(battery=73)
+        code, out, _err = run_main(["battery"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("73%", out)
+        self.assertTrue(device.closed)
+
+    def test_battery_unknown(self):
+        device = FakeDevice(battery=None)
+        code, _out, err = run_main(["battery"], device)
+        self.assertEqual(code, 1)
+        self.assertIn("Battery: unknown", err)
+        self.assertTrue(device.closed)
+
+    def test_status(self):
+        device = FakeDevice(
+            battery=73,
+            hardware=protocol.HardwareInfo(
+                device_name="P10", firmware="1.2.3", gaming_mode=True
+            ),
+        )
+        code, out, _err = run_main(["status"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("ANC:", out)
+        self.assertIn("Battery:  73%", out)
+        self.assertIn("Gaming:   on", out)
+        self.assertTrue(device.closed)
+
+    def test_factory_error(self):
+        def factory(address, timeout):
+            raise RuntimeError("boom")
+
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["battery"], device_factory=factory)
+        self.assertEqual(code, 1)
+        self.assertIn("boom", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

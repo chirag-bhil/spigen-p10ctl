@@ -19,39 +19,68 @@ Everything goes through BLE using BlueZ, the Bluetooth stack Linux already ships
 
 ## Status
 
-**Early development — pre-v0.1.** Nothing is released yet. The CLI name, the commands, and their
-output are still planned rather than shipped, and the interfaces may change before v0.1. Treat the
-usage section below as the intended shape of the tool, not as a working release.
+**Prototype — works with the headphones; interfaces may change before v0.1.** This is a pre-v0.1
+implementation, not a stable release.
 
 ## Requirements
 
 - Linux with **BlueZ** (the system Bluetooth stack)
 - **Python 3.10 or newer**
-- A working BLE adapter
-- **No pip installs** — the goal is to run from a checkout with the Python standard library and
-  the system BlueZ stack only
+- System packages: `bluez`, `bluez-utils`, `python-dbus`, `python-gobject`
+- **No pip installs**
 
-## Planned usage
+On Arch:
 
 ```sh
-# switch ANC profile: deep | adaptive | commuting | anti-wind | transparency | off
-p10ctl anc deep
+sudo pacman -S --needed bluez bluez-utils python python-dbus python-gobject
+sudo systemctl enable --now bluetooth.service
+```
 
-# show current ANC profile, battery and gaming mode
-p10ctl status
+Pair the headphones once with `bluetoothctl` before using `p10ctl`.
+
+## Usage
+
+From a checkout:
+
+```sh
+# list commands and options
+./p10ctl --help
+
+# switch ANC profile: deep | adaptive | commuting | antiwind | transparency | off
+./p10ctl anc deep
 
 # print the battery level
-p10ctl battery
+./p10ctl battery
 
 # toggle low-latency gaming mode
-p10ctl gaming on
+./p10ctl gaming on
+./p10ctl gaming off
+
+# show battery and gaming mode
+./p10ctl status
 ```
+
+Pass `--address AA:BB:CC:DD:EE:FF` to select a specific headphone and `--timeout SECONDS` to
+change the BLE response timeout (default 3 seconds).
+
+ANC is write-only: the headphones do not report the active profile, so `status` shows it as
+unknown. Battery level and gaming mode are read from the device. Run as your normal user, not with
+`sudo`.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+The tests do not need Bluetooth or the headphones.
 
 ## Credits
 
 The BLE protocol details were worked out from the reference implementation
 [SurajPa05/Spigen-Audio-CTRL-Linux](https://github.com/SurajPa05/Spigen-Audio-CTRL-Linux),
-which is MIT licensed. Thanks to its author for publishing the protocol notes.
+which is MIT licensed. Thanks to its author for publishing the protocol notes. The RCSP frame
+format and BLE characteristic UUIDs follow that reference implementation.
 
 ## License
 

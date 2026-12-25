@@ -1,0 +1,117 @@
+"""Command-line interface for p10ctl."""
+
+import argparse
+import sys
+
+from . import protocol
+
+ANC_CHOICES = ("deep", "adaptive", "commuting", "antiwind", "transparency", "off")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="p10ctl",
+        description=(
+            "Unofficial Linux CLI controller for the Spigen SA-HP P10 headphones "
+            "over BLE (BlueZ)."
+        ),
+    )
+    parser.add_argument(
+        "--address",
+        metavar="ADDRESS",
+        help="headphone Bluetooth address, e.g. AA:BB:CC:DD:EE:FF",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=3.0,
+        metavar="SECONDS",
+        help="BLE response timeout in seconds (default: 3.0)",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    anc_parser = subparsers.add_parser("anc", help="set the active ANC profile")
+    anc_parser.add_argument("profile", choices=ANC_CHOICES)
+
+    subparsers.add_parser("battery", help="print the battery level")
+
+    gaming_parser = subparsers.add_parser("gaming", help="turn low-latency gaming mode on or off")
+    gaming_parser.add_argument("state", choices=("on", "off"))
+
+    subparsers.add_parser("status", help="show ANC, battery and gaming mode")
+
+    return parser
+
+
+def _default_device_factory(address, timeout):
+    from .ble import Device
+
+    return Device(address=address, timeout=timeout)
+
+
+def main(argv: list[str] | None = None, device_factory=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if device_factory is None:
+        device_factory = _default_device_factory
+
+    device = None
+    try:
+        device = device_factory(args.address, args.timeout)
+        device.open()
+
+        if args.command == "anc":
+            device.anc(args.profile)
+            print(f"ANC profile set to {args.profile}")
+            return 0
+
+        if args.command == "gaming":
+            enabled = args.state == "on"
+            device.gaming(enabled)
+            print(f"Gaming mode {'on' if enabled else 'off'}")
+            return 0
+
+        if args.command == "battery":
+            level = device.battery()
+            if level is None:
+                print(
+                    "Battery: unknown (no response from the headphones)",
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"Battery: {level}%")
+            return 0
+
+        if args.command == "status":
+            level = device.battery()
+            info = device.hardware()
+            anc_line = "unknown (the headphones do not report the active ANC profile)"
+            battery_line = f"{level}%" if level is not None else "unknown"
+            gaming_line = (
+                "unknown"
+                if info.gaming_mode is None
+                else ("on" if info.gaming_mode else "off")
+            )
+            print(f"ANC:      {anc_line}")
+            print(f"Battery:  {battery_line}")
+            print(f"Gaming:   {gaming_line}")
+            return 0
+
+    except ImportError:
+        print(
+            "python-dbus and python-gobject are required (system packages — see README)",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception as error:
+        print(f"p10ctl: {error}", file=sys.stderr)
+        return 1
+    finally:
+        if device is not None:
+            try:
+                device.close()
+            except Exception:
+                pass
+
+    return 1
