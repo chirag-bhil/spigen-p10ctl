@@ -111,6 +111,13 @@ class TestCli(unittest.TestCase):
         self.assertIn("Gaming:   on", out)
         self.assertTrue(device.closed)
 
+    def test_debug_flag(self):
+        device = FakeDevice()
+        code, out, _err = run_main(["--debug", "battery"], device)
+        self.assertEqual(code, 0)
+        self.assertTrue(device.debug)
+        self.assertIn("73%", out)
+
     def test_factory_error(self):
         def factory(address, timeout):
             raise RuntimeError("boom")

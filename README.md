@@ -62,6 +62,7 @@ From a checkout:
 
 Pass `--address AA:BB:CC:DD:EE:FF` to select a specific headphone and `--timeout SECONDS` to
 change the BLE response timeout (default 3 seconds).
+Add `--debug` to print BlueZ discovery progress and a diagnostic report when the control endpoint is not found.
 
 ANC is write-only: the headphones do not report the active profile, so `status` shows it as
 unknown. Battery level and gaming mode are read from the device. Run as your normal user, not with

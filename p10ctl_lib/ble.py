@@ -1,27 +1,36 @@
 """BlueZ D-Bus BLE transport for the Spigen SA-HP P10."""
 
+import sys
+import time
+
 import dbus
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 from . import protocol
+from .bluez import (
+    ADAPTER,
+    BATTERY,
+    BLUEZ,
+    CHAR_BATTERY_UUID,
+    CHAR_NOTIFY_UUID,
+    CHAR_WRITE_UUID,
+    CHARACTERISTIC,
+    DEVICE,
+    OBJECT_MANAGER,
+    PROPERTIES,
+    discover_characteristics,
+    find_adapter,
+    find_device_candidates,
+    has_write_char,
+    list_characteristics,
+    name_matches,
+    uuid_matches,
+)
 
-BLUEZ = "org.bluez"
-OBJECT_MANAGER = "org.freedesktop.DBus.ObjectManager"
-PROPERTIES = "org.freedesktop.DBus.Properties"
-ADAPTER = "org.bluez.Adapter1"
-DEVICE = "org.bluez.Device1"
-CHARACTERISTIC = "org.bluez.GattCharacteristic1"
-BATTERY = "org.bluez.Battery1"
-
-CHAR_WRITE_UUID = "0000ae01-0000-1000-8000-00805f9b34fb"
-CHAR_NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"
-CHAR_BATTERY_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
-
-
-def uuid_matches(uuid: str, short: str) -> bool:
-    uuid = uuid.lower()
-    return uuid.startswith(f"0000{short}-") or uuid == short or short in uuid.split("-")[0]
+SERVICES_TIMEOUT = 15.0
+SCAN_TIMEOUT = 10.0
+POLL_INTERVAL = 0.25
 
 
 class BleError(RuntimeError):
@@ -29,9 +38,10 @@ class BleError(RuntimeError):
 
 
 class Device:
-    def __init__(self, address: str | None = None, timeout: float = 3.0):
+    def __init__(self, address: str | None = None, timeout: float = 3.0, debug: bool = False):
         self.address = address
         self.timeout = timeout
+        self.debug = debug
         self.bus = None
         self.manager = None
         self.device_path = None
@@ -46,28 +56,232 @@ class Device:
         self._connected_by_us = False
         self._signal = None
 
+    def _debug(self, message: str) -> None:
+        if self.debug:
+            print(f"p10ctl: {message}", file=sys.stderr)
+
+    @staticmethod
+    def _is_dbus_error(error, name: str) -> bool:
+        get_name = getattr(error, "get_dbus_name", None)
+        dbus_name = ""
+        if callable(get_name):
+            try:
+                dbus_name = str(get_name() or "")
+            except Exception:
+                dbus_name = ""
+        return name in dbus_name or name in str(error)
+
     def _name_matches(self, props) -> bool:
-        for key in ("Name", "Alias"):
-            value = str(props.get(key, "")).upper()
-            if "SPIGEN" in value or "SA-HP" in value or "P10" in value:
-                return True
-        return False
+        return name_matches(props)
 
     def _has_write_char(self, objects, device_path: str) -> bool:
-        prefix = device_path + "/"
-        for path, interfaces in objects.items():
-            if not str(path).startswith(prefix):
-                continue
-            char = interfaces.get(CHARACTERISTIC)
-            if not char:
-                continue
-            uuid = str(char.get("UUID", ""))
-            flags = {str(v) for v in char.get("Flags", [])}
-            if (uuid_matches(uuid, "ae01") or uuid_matches(uuid, "0001")) and (
-                "write" in flags or "write-without-response" in flags
-            ):
-                return True
+        return has_write_char(objects, device_path)
+
+    def _get_prop(self, props_iface, props: dict, key: str):
+        try:
+            return props_iface.Get(DEVICE, key)
+        except Exception:
+            return props.get(key)
+
+    def _wait_services_resolved(self, props_iface, path: str) -> bool:
+        polls = max(1, int(SERVICES_TIMEOUT / POLL_INTERVAL))
+        for attempt in range(polls):
+            try:
+                if bool(props_iface.Get(DEVICE, "ServicesResolved")):
+                    return True
+            except dbus.DBusException as error:
+                self._debug(f"{path}: ServicesResolved query failed: {error}")
+                return False
+            if attempt + 1 < polls:
+                time.sleep(POLL_INTERVAL)
         return False
+
+    def _try_candidates(self, objects, attempted: set[str]) -> bool:
+        for path, props in find_device_candidates(objects, self.address):
+            if path in attempted:
+                continue
+            attempted.add(path)
+            self._debug(f"trying {path}")
+            obj = self.bus.get_object(BLUEZ, path)
+            device_iface = dbus.Interface(obj, DEVICE)
+            props_iface = dbus.Interface(obj, PROPERTIES)
+
+            was_connected = bool(
+                self._get_prop(props_iface, props, "Connected")
+            )
+            self._debug(f"{path}: Connected={was_connected}")
+            self.device_path = path
+            self.device_props = props
+            self._connected_by_us = False
+            self.write_path = None
+            self.notify_path = None
+            self.battery_path = None
+
+            try:
+                try:
+                    # Device1.Connected can reflect Classic A2DP alone. Calling
+                    # Connect() anyway lets BlueZ attach the missing BLE profile.
+                    device_iface.Connect()
+                    self._debug(f"{path}: Connect() succeeded")
+                except dbus.DBusException as error:
+                    if self._is_dbus_error(error, "AlreadyConnected"):
+                        self._debug(f"{path}: Connect() AlreadyConnected (ignored)")
+                    else:
+                        raise
+
+                if not was_connected:
+                    self._connected_by_us = True
+
+                resolved = self._wait_services_resolved(props_iface, path)
+                self._debug(f"{path}: ServicesResolved={resolved}")
+                if not resolved:
+                    self._connected_by_us = False
+                    continue
+
+                fresh_objects = self.manager.GetManagedObjects()
+                chars = discover_characteristics(fresh_objects, path)
+                self.write_path = chars.write_path
+                self.notify_path = chars.notify_path
+                self.battery_path = chars.battery_path
+                if not self.write_path:
+                    self._debug(f"{path}: no writable RCSP characteristic found")
+                    self._connected_by_us = False
+                    continue
+
+                self._debug(f"{path}: write characteristic {self.write_path}")
+                if self.notify_path:
+                    self._start_notify()
+                self._signal = self.bus.add_signal_receiver(
+                    self._on_properties_changed,
+                    signal_name="PropertiesChanged",
+                    dbus_interface=PROPERTIES,
+                    path_keyword="path",
+                )
+                self._pending = None
+                return True
+            except dbus.DBusException as error:
+                self._debug(f"{path}: attempt failed: {error}")
+                self._connected_by_us = False
+                self.write_path = None
+                self.notify_path = None
+                self.battery_path = None
+                continue
+        return False
+
+    def _scan_for_le_devices(self, attempted: set[str]):
+        """Run a short LE discovery to expose the BLE control endpoint."""
+        objects = self.manager.GetManagedObjects()
+        adapter_path = find_adapter(objects)
+        if adapter_path is None:
+            self._debug("LE scan skipped: no Adapter1 found")
+            return objects
+
+        adapter = dbus.Interface(self.bus.get_object(BLUEZ, adapter_path), ADAPTER)
+        started = False
+        seen_new: set[str] = set()
+        self._debug(f"LE scan started via {adapter_path} (Transport=le)")
+        try:
+            adapter.SetDiscoveryFilter({"Transport": dbus.String("le")})
+            try:
+                adapter.StartDiscovery()
+                started = True
+            except dbus.DBusException as error:
+                if not self._is_dbus_error(error, "InProgress"):
+                    raise
+                self._debug("LE discovery already in progress")
+
+            polls = max(1, int(SCAN_TIMEOUT / POLL_INTERVAL))
+            for attempt in range(polls):
+                time.sleep(POLL_INTERVAL)
+                objects = self.manager.GetManagedObjects()
+                candidates = find_device_candidates(objects, self.address)
+                for path, _props in candidates:
+                    if path not in attempted and path not in seen_new:
+                        seen_new.add(path)
+                        self._debug(f"LE scan: new candidate {path}")
+                if any(path not in attempted for path, _props in candidates) or any(
+                    has_write_char(objects, path) for path, _props in candidates
+                ):
+                    break
+        finally:
+            if started:
+                try:
+                    adapter.StopDiscovery()
+                    self._debug("LE scan stopped")
+                except Exception as error:
+                    self._debug(f"StopDiscovery failed: {error}")
+        return self.manager.GetManagedObjects()
+
+    def _print_debug_report(self, objects) -> None:
+        """Best-effort stderr dump; must never mask the BleError being raised."""
+        if not self.debug:
+            return
+        try:
+            self._debug("BlueZ diagnostic report:")
+            candidates = find_device_candidates(objects, self.address)
+            if not candidates:
+                target = f" with address {self.address}" if self.address else ""
+                self._debug(f"no Device1 matched{target}")
+                self._debug("Device1 objects present:")
+                devices = sorted(
+                    (
+                        (str(path), interfaces.get(DEVICE, {}))
+                        for path, interfaces in objects.items()
+                        if DEVICE in interfaces
+                    ),
+                    key=lambda item: item[0],
+                )
+                if not devices:
+                    self._debug("  (none)")
+                for path, props in devices:
+                    name = props.get("Name") or props.get("Alias") or ""
+                    address = props.get("Address", "")
+                    self._debug(
+                        f"  device {path}: Name/Alias={name} Address={address} "
+                        f"Connected={props.get('Connected')} "
+                        f"ServicesResolved={props.get('ServicesResolved')}"
+                    )
+                    for char_path, uuid, flags in list_characteristics(objects, path):
+                        self._debug(
+                            f"    characteristic {char_path}: UUID={uuid} Flags={flags}"
+                        )
+                return
+
+            for path, props in candidates:
+                try:
+                    props_iface = dbus.Interface(
+                        self.bus.get_object(BLUEZ, path), PROPERTIES
+                    )
+                    connected = props_iface.Get(DEVICE, "Connected")
+                    resolved = props_iface.Get(DEVICE, "ServicesResolved")
+                    self._debug(
+                        f"device {path}: Connected={connected} ServicesResolved={resolved}"
+                    )
+                except Exception as error:
+                    self._debug(
+                        f"device {path}: property query failed ({error}); snapshot "
+                        f"Connected={props.get('Connected')} "
+                        f"ServicesResolved={props.get('ServicesResolved')}"
+                    )
+                for char_path, uuid, flags in list_characteristics(objects, path):
+                    self._debug(
+                        f"  characteristic {char_path}: UUID={uuid} Flags={flags}"
+                    )
+        except Exception as error:
+            self._debug(f"diagnostic report failed: {error}")
+
+    def _start_notify(self) -> None:
+        try:
+            notify_iface = dbus.Interface(
+                self.bus.get_object(BLUEZ, self.notify_path), CHARACTERISTIC
+            )
+            notify_iface.StartNotify()
+        except dbus.DBusException as error:
+            if (
+                not self._is_dbus_error(error, "AlreadyNotifying")
+                and "Already notifying" not in str(error)
+            ):
+                raise
 
     def open(self) -> None:
         DBusGMainLoop(set_as_default=True)
@@ -77,90 +291,25 @@ class Device:
         )
         objects = self.manager.GetManagedObjects()
 
-        candidates = []
-        for path, interfaces in objects.items():
-            props = interfaces.get(DEVICE)
-            if not props:
-                continue
-            if self.address is not None:
-                if str(props.get("Address", "")).upper() != self.address.upper():
-                    continue
-            elif not self._name_matches(props):
-                continue
-            has_write = self._has_write_char(objects, str(path))
-            connected = bool(props.get("Connected", False))
-            candidates.append(((has_write, connected), str(path), props))
+        attempted: set[str] = set()
+        if self._try_candidates(objects, attempted):
+            return
 
-        if not candidates:
+        objects = self._scan_for_le_devices(attempted)
+        # An LE advertisement can make the same dual-mode Device1 connectable
+        # over its BLE bearer, so previously attempted paths must be retried.
+        attempted.clear()
+        if self._try_candidates(objects, attempted):
+            return
+
+        self._print_debug_report(objects)
+        if not find_device_candidates(objects, self.address):
             raise BleError(
                 "no Spigen SA-HP P10 found — pair it once with bluetoothctl, or pass --address"
             )
-
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        _rank, self.device_path, self.device_props = candidates[0]
-
-        if not self.device_props.get("Connected"):
-            try:
-                device_iface = dbus.Interface(
-                    self.bus.get_object(BLUEZ, self.device_path), DEVICE
-                )
-                device_iface.Connect()
-                self._connected_by_us = True
-            except dbus.DBusException as error:
-                raise BleError(f"could not connect to the headphones: {error}") from error
-
-        objects = self.manager.GetManagedObjects()
-        prefix = self.device_path + "/"
-        write_candidates = []
-        notify_candidates = []
-        for path, interfaces in objects.items():
-            path = str(path)
-            if not path.startswith(prefix):
-                continue
-            char = interfaces.get(CHARACTERISTIC)
-            if not char:
-                continue
-            uuid = str(char.get("UUID", ""))
-            flags = {str(v) for v in char.get("Flags", [])}
-
-            if uuid_matches(uuid, "ae01") or uuid_matches(uuid, "0001"):
-                if ("write" in flags or "write-without-response" in flags) and self.write_path is None:
-                    write_candidates.append((0 if uuid_matches(uuid, "ae01") else 1, path))
-            if uuid_matches(uuid, "ae02") or uuid_matches(uuid, "0002"):
-                if "notify" in flags:
-                    notify_candidates.append((0 if uuid_matches(uuid, "ae02") else 1, path))
-            if uuid_matches(uuid, "2a19") and self.battery_path is None:
-                self.battery_path = path
-
-        if write_candidates:
-            write_candidates.sort()
-            self.write_path = write_candidates[0][1]
-        if notify_candidates:
-            notify_candidates.sort()
-            self.notify_path = notify_candidates[0][1]
-
-        if not self.write_path:
-            raise BleError(
-                "headphones connected but the RCSP write characteristic (ae01) was not found"
-            )
-
-        if self.notify_path:
-            try:
-                notify_iface = dbus.Interface(
-                    self.bus.get_object(BLUEZ, self.notify_path), CHARACTERISTIC
-                )
-                notify_iface.StartNotify()
-            except dbus.DBusException as error:
-                if "AlreadyNotifying" not in str(error) and "Already notifying" not in str(error):
-                    raise
-
-        self._signal = self.bus.add_signal_receiver(
-            self._on_properties_changed,
-            signal_name="PropertiesChanged",
-            dbus_interface=PROPERTIES,
-            path_keyword="path",
+        raise BleError(
+            "headphones connected but the RCSP write characteristic (ae01) was not found"
         )
-        self._pending = None
 
     def _on_properties_changed(self, interface, changed, invalidated, path=None):
         if interface == CHARACTERISTIC and path == self.notify_path and "Value" in changed:

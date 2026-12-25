@@ -28,6 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="BLE response timeout in seconds (default: 3.0)",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="print BlueZ discovery progress and a diagnostic report on failure",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -59,6 +64,8 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
     device = None
     try:
         device = device_factory(args.address, args.timeout)
+        if args.debug:
+            device.debug = True
         device.open()
 
         if args.command == "anc":

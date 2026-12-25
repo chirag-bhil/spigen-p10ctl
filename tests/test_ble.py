@@ -1,0 +1,485 @@
+"""Tests for the BlueZ D-Bus transport with stubbed dbus/gi modules."""
+
+import contextlib
+import io
+import sys
+import types
+import unittest
+from unittest import mock
+
+from p10ctl_lib import bluez
+
+AE01 = bluez.CHAR_WRITE_UUID
+AE02 = bluez.CHAR_NOTIFY_UUID
+BATTERY_UUID = bluez.CHAR_BATTERY_UUID
+ADAPTER = "/org/bluez/hci0"
+A2DP = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+BLE = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF_ble"
+
+
+class FakeDBusException(Exception):
+    def __init__(self, message="", name=None):
+        super().__init__(message)
+        self._name = name
+
+    def get_dbus_name(self):
+        return self._name or str(self).split(":")[0]
+
+
+class FakeObject:
+    def __init__(self, path):
+        self.path = path
+
+
+class FakeBus:
+    def __init__(self, objects):
+        self.objects = objects
+        self.calls = []
+        self.connect_errors = {}
+        self.discovery_errors = {}
+        self.services = {}
+        self.connected_override = {}
+        self.on_connect = None
+        self.on_start_discovery = None
+        self.get_hook = None
+        self.signal_receivers = []
+
+    def get_object(self, service, path):
+        return FakeObject(path)
+
+    def add_signal_receiver(self, *args, **kwargs):
+        self.calls.append(("add_signal_receiver",))
+        self.signal_receivers.append((args, kwargs))
+        return len(self.signal_receivers)
+
+    def remove_signal_receiver(self, token):
+        self.calls.append(("remove_signal_receiver", token))
+
+    def find(self, iface=None, path=None, method=None):
+        return [
+            call
+            for call in self.calls
+            if (iface is None or call[0] == iface)
+            and (path is None or call[1] == path)
+            and (method is None or call[2] == method)
+        ]
+
+
+class FakeInterface:
+    def __init__(self, bus, obj, iface):
+        self.bus = bus
+        self.path = str(obj.path)
+        self.iface = iface
+
+    def _log(self, method, *args):
+        self.bus.calls.append((self.iface, self.path, method, *args))
+
+    def GetManagedObjects(self):
+        self._log("GetManagedObjects")
+        return dict(self.bus.objects)
+
+    def Get(self, interface, prop):
+        self._log("Get", interface, prop)
+        if self.bus.get_hook is not None:
+            self.bus.get_hook(self.path, interface, prop)
+        if interface == bluez.DEVICE and prop == "Connected" and self.path in self.bus.connected_override:
+            return self.bus.connected_override[self.path]
+        if interface == bluez.DEVICE and prop == "ServicesResolved" and self.path in self.bus.services:
+            values = self.bus.services[self.path]
+            if isinstance(values, list):
+                return values.pop(0) if len(values) > 1 else values[0]
+            return values
+        try:
+            return self.bus.objects[self.path][interface][prop]
+        except KeyError as error:
+            raise FakeDBusException(
+                f"org.freedesktop.DBus.Error.UnknownProperty: {prop}",
+                name="org.freedesktop.DBus.Error.UnknownProperty",
+            ) from error
+
+    def Connect(self):
+        self._log("Connect")
+        error = self.bus.connect_errors.get(self.path)
+        if error is not None:
+            if isinstance(error, Exception):
+                raise error
+            error()
+        if self.bus.on_connect is not None:
+            self.bus.on_connect(self.path)
+
+    def Disconnect(self):
+        self._log("Disconnect")
+
+    def SetDiscoveryFilter(self, filt):
+        self._log("SetDiscoveryFilter", dict(filt))
+
+    def StartDiscovery(self):
+        self._log("StartDiscovery")
+        error = self.bus.discovery_errors.get(self.path)
+        if error is not None:
+            raise error
+        if self.bus.on_start_discovery is not None:
+            self.bus.on_start_discovery()
+
+    def StopDiscovery(self):
+        self._log("StopDiscovery")
+
+    def StartNotify(self):
+        self._log("StartNotify")
+
+    def StopNotify(self):
+        self._log("StopNotify")
+
+    def WriteValue(self, value, options):
+        self._log("WriteValue", bytes(value), dict(options))
+
+    def ReadValue(self, options):
+        self._log("ReadValue", dict(options))
+        return b"\x4d"
+
+
+_state = {"bus": None}
+
+
+def _install_stubs():
+    dbus = types.ModuleType("dbus")
+    dbus.DBusException = FakeDBusException
+    dbus.String = type("String", (str,), {})
+    dbus.ByteArray = bytes
+    dbus.Boolean = bool
+    dbus.ObjectPath = str
+    dbus.SystemBus = lambda: _state["bus"]
+    dbus.Interface = lambda obj, iface: FakeInterface(_state["bus"], obj, iface)
+
+    mainloop = types.ModuleType("dbus.mainloop")
+    glib = types.ModuleType("dbus.mainloop.glib")
+    glib.DBusGMainLoop = lambda set_as_default=False: None
+    mainloop.glib = glib
+    dbus.mainloop = mainloop
+
+    gi = types.ModuleType("gi")
+    repository = types.ModuleType("gi.repository")
+
+    class FakeMainLoop:
+        def run(self):
+            pass
+
+        def quit(self):
+            pass
+
+    repository.GLib = types.SimpleNamespace(
+        MainLoop=FakeMainLoop,
+        timeout_add=lambda *args: 1,
+        source_remove=lambda *args: None,
+    )
+    gi.repository = repository
+
+    sys.modules["dbus"] = dbus
+    sys.modules["dbus.mainloop"] = mainloop
+    sys.modules["dbus.mainloop.glib"] = glib
+    sys.modules["gi"] = gi
+    sys.modules["gi.repository"] = repository
+
+
+_install_stubs()
+from p10ctl_lib import ble  # noqa: E402  (dbus/gi stubs must be in place first)
+
+
+def tearDownModule():
+    for name in (
+        "p10ctl_lib.ble",
+        "dbus",
+        "dbus.mainloop",
+        "dbus.mainloop.glib",
+        "gi",
+        "gi.repository",
+    ):
+        sys.modules.pop(name, None)
+    _state["bus"] = None
+
+
+def device(path, connected=True, resolved=True, name="Spigen SA-HP P10", address="AA:BB:CC:DD:EE:FF"):
+    return {
+        path: {
+            bluez.DEVICE: {
+                "Name": name,
+                "Address": address,
+                "Connected": connected,
+                "ServicesResolved": resolved,
+            }
+        }
+    }
+
+
+def characteristic(base, index, uuid, flags):
+    path = f"{base}/service000{index}/char000{index}"
+    return {path: {bluez.CHARACTERISTIC: {"UUID": uuid, "Flags": list(flags)}}}
+
+
+def tree(*parts):
+    objects = {ADAPTER: {bluez.ADAPTER: {"Powered": True}}}
+    for part in parts:
+        objects.update(part)
+    return objects
+
+
+class TestBleOpen(unittest.TestCase):
+    def _add(self, *parts):
+        for part in parts:
+            self.objects.update(part)
+
+    def setUp(self):
+        self.objects = tree()
+        self.bus = FakeBus(self.objects)
+        _state["bus"] = self.bus
+        self.sleep_patch = mock.patch.object(ble.time, "sleep", return_value=None)
+        self.sleep_patch.start()
+        ble.SERVICES_TIMEOUT = 0.5
+        ble.SCAN_TIMEOUT = 0.25
+        ble.POLL_INTERVAL = 0.05
+
+    def tearDown(self):
+        self.sleep_patch.stop()
+        _state["bus"] = None
+        ble.SERVICES_TIMEOUT = 15.0
+        ble.SCAN_TIMEOUT = 10.0
+        ble.POLL_INTERVAL = 0.25
+
+    def test_connected_device_still_calls_connect_and_polls_services(self):
+        self._add(
+            device(A2DP, connected=True, resolved=False),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+            characteristic(A2DP, 2, BATTERY_UUID, ["read"]),
+        )
+        self.bus.services[A2DP] = [False, False, True]
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            self.assertEqual(self.bus.find(bluez.DEVICE, A2DP, "Connect"), [(bluez.DEVICE, A2DP, "Connect")])
+            self.assertGreaterEqual(len(self.bus.find(bluez.PROPERTIES, A2DP, "Get")), 3)
+            self.assertEqual(dev.write_path, f"{A2DP}/service0000/char0000")
+            self.assertEqual(dev.notify_path, f"{A2DP}/service0001/char0001")
+            self.assertEqual(dev.battery_path, f"{A2DP}/service0002/char0002")
+            self.assertEqual(self.bus.find(bluez.CHARACTERISTIC, dev.notify_path, "StartNotify"),
+                             [(bluez.CHARACTERISTIC, dev.notify_path, "StartNotify")])
+            self.assertFalse(dev._connected_by_us)
+            self.assertIn("Connect() succeeded", err.getvalue())
+            self.assertIn("ServicesResolved=True", err.getvalue())
+        finally:
+            dev.close()
+        self.assertEqual(self.bus.find(bluez.DEVICE, A2DP, "Disconnect"), [])
+
+    def test_already_connected_dbus_error_is_ignored(self):
+        self._add(
+            device(A2DP, connected=True),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        self.bus.connect_errors[A2DP] = FakeDBusException(
+            "org.bluez.Error.AlreadyConnected: already connected",
+            name="org.bluez.Error.AlreadyConnected",
+        )
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        try:
+            self.assertEqual(len(self.bus.find(bluez.DEVICE, A2DP, "Connect")), 1)
+            self.assertEqual(dev.write_path, f"{A2DP}/service0000/char0000")
+            self.assertFalse(dev._connected_by_us)
+        finally:
+            dev.close()
+        self.assertIn("AlreadyConnected", err.getvalue())
+
+    def test_services_never_resolve_failure_with_debug_report(self):
+        self._add(
+            device(A2DP, connected=True, resolved=False),
+            characteristic(A2DP, 0, AE01, ["write", "notify"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.bus.services[A2DP] = [False]
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(ble.BleError):
+                dev.open()
+        report = err.getvalue()
+        self.assertIn(A2DP, report)
+        self.assertIn("ServicesResolved=False", report)
+        self.assertIn(AE01, report)
+        self.assertIn("write", report)
+        self.assertIn(AE02, report)
+        self.assertIn("notify", report)
+        self.assertEqual(len(self.bus.find(bluez.ADAPTER, ADAPTER, "StartDiscovery")), 1)
+        self.assertEqual(len(self.bus.find(bluez.ADAPTER, ADAPTER, "StopDiscovery")), 1)
+
+    def test_services_never_resolve_without_debug_is_quiet(self):
+        self._add(device(A2DP, connected=True, resolved=False))
+        err = io.StringIO()
+        dev = ble.Device()
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(ble.BleError):
+                dev.open()
+        self.assertEqual(err.getvalue(), "")
+
+    def test_le_scan_reveals_second_device_with_write_char(self):
+        self._add(
+            device(A2DP, connected=True),
+            characteristic(A2DP, 0, "0000180f-0000-1000-8000-00805f9b34fb", ["read"]),
+        )
+
+        def reveal_ble_device():
+            self._add(
+                device(BLE, connected=False),
+                characteristic(BLE, 0, AE01, ["write"]),
+                characteristic(BLE, 1, AE02, ["notify"]),
+            )
+
+        self.bus.on_start_discovery = reveal_ble_device
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            dev.open()
+        self.assertEqual(dev.device_path, BLE)
+        self.assertEqual(dev.write_path, f"{BLE}/service0000/char0000")
+        self.assertEqual(dev.notify_path, f"{BLE}/service0001/char0001")
+        self.assertEqual(
+            self.bus.find(bluez.ADAPTER, ADAPTER, "SetDiscoveryFilter"),
+            [(bluez.ADAPTER, ADAPTER, "SetDiscoveryFilter", {"Transport": "le"})],
+        )
+        self.assertEqual(len(self.bus.find(bluez.ADAPTER, ADAPTER, "StartDiscovery")), 1)
+        self.assertEqual(len(self.bus.find(bluez.ADAPTER, ADAPTER, "StopDiscovery")), 1)
+        self.assertTrue(self.bus.find(bluez.DEVICE, A2DP, "Connect"))
+        self.assertTrue(self.bus.find(bluez.DEVICE, BLE, "Connect"))
+        self.assertIn("LE scan", err.getvalue())
+        self.assertIn(BLE, err.getvalue())
+
+    def test_le_scan_retries_previously_attempted_same_path(self):
+        self._add(device(A2DP, connected=True))
+        self.bus.on_start_discovery = lambda: self._add(
+            characteristic(A2DP, 0, AE01, ["write"])
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            self.assertEqual(dev.device_path, A2DP)
+            self.assertEqual(dev.write_path, f"{A2DP}/service0000/char0000")
+            self.assertEqual(len(self.bus.find(bluez.DEVICE, A2DP, "Connect")), 2)
+            self.assertEqual(len(self.bus.find(bluez.ADAPTER, ADAPTER, "StopDiscovery")), 1)
+        finally:
+            dev.close()
+        self.assertFalse(dev._connected_by_us)
+        self.assertEqual(self.bus.find(bluez.DEVICE, A2DP, "Disconnect"), [])
+
+    def test_connect_error_other_than_already_connected_fails_candidate(self):
+        self._add(
+            device(A2DP, connected=True),
+            device(BLE, connected=False),
+            characteristic(BLE, 0, AE01, ["write"]),
+        )
+        self.bus.connect_errors[A2DP] = FakeDBusException(
+            "org.bluez.Error.Failed: no reply", name="org.bluez.Error.Failed"
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            self.assertEqual(dev.device_path, BLE)
+            self.assertEqual(dev.write_path, f"{BLE}/service0000/char0000")
+        finally:
+            dev.close()
+        self.assertEqual(self.bus.find(bluez.DEVICE, A2DP, "Disconnect"), [])
+        self.assertEqual(len(self.bus.find(bluez.DEVICE, BLE, "Disconnect")), 1)
+
+    def test_no_matching_device(self):
+        self._add(
+            device(A2DP, name="JBL Speaker"),
+        )
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(ble.BleError) as raised:
+                dev.open()
+        self.assertIn("no Spigen SA-HP P10 found", str(raised.exception))
+        self.assertIn("no Device1 matched", err.getvalue())
+
+    def test_debug_report_lists_unmatched_devices(self):
+        self._add(
+            device(A2DP, name="JBL Speaker", address="11:22:33:44:55:66"),
+        )
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(ble.BleError) as raised:
+                dev.open()
+        report = err.getvalue()
+        self.assertIn("no Spigen SA-HP P10 found", str(raised.exception))
+        self.assertIn("no Device1 matched", report)
+        self.assertIn("Device1 objects present:", report)
+        self.assertIn(A2DP, report)
+        self.assertIn("JBL Speaker", report)
+        self.assertIn("11:22:33:44:55:66", report)
+        self.assertIn("Connected=True", report)
+        self.assertIn("ServicesResolved=True", report)
+
+    def test_debug_report_property_query_error_does_not_mask_ble_error(self):
+        self._add(
+            device(A2DP, connected=True, resolved=False),
+            characteristic(A2DP, 0, AE01, ["write", "notify"]),
+        )
+        self.bus.services[A2DP] = [False]
+
+        def break_property_queries():
+            def raise_error(path, interface, prop):
+                raise FakeDBusException(
+                    "org.freedesktop.DBus.Error.Failed: property query broken",
+                    name="org.freedesktop.DBus.Error.Failed",
+                )
+
+            self.bus.get_hook = raise_error
+
+        self.bus.on_start_discovery = break_property_queries
+        err = io.StringIO()
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(err):
+            with self.assertRaises(ble.BleError) as raised:
+                dev.open()
+        self.assertIn("RCSP write characteristic (ae01) was not found", str(raised.exception))
+        report = err.getvalue()
+        self.assertIn(A2DP, report)
+        self.assertIn("property query failed", report)
+        self.assertIn(AE01, report)
+        self.assertIn("write", report)
+        self.assertNotIn("property query broken", str(raised.exception))
+
+    def test_debug_report_dbus_interface_error_does_not_raise(self):
+        self._add(
+            device(A2DP, connected=True),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device(debug=True)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), mock.patch.object(
+            ble.dbus, "Interface", side_effect=RuntimeError("interface broken")
+        ):
+            dev._print_debug_report(self.objects)
+        report = err.getvalue()
+        self.assertIn(A2DP, report)
+        self.assertIn("property query failed", report)
+        self.assertIn(AE01, report)
+
+    def test_disconnected_device_is_disconnected_on_close(self):
+        self._add(
+            device(A2DP, connected=False),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        self.assertTrue(dev._connected_by_us)
+        dev.close()
+        self.assertEqual(len(self.bus.find(bluez.DEVICE, A2DP, "Disconnect")), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
