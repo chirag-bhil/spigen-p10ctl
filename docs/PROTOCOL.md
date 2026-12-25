@@ -48,6 +48,15 @@ Request payload is a 32-bit big-endian mask: `FF FF FF FF` (0xFFFFFFFF) asks for
 | 10 | SleepMode | sleep mode state (not exposed by the CLI) |
 | 12 | VolumeBalance | volume balance (not exposed by the CLI) |
 
+Battery is TLV type 0 of the `0xC1` GetAdvInfo response (`value[0] & 0x7F` = percent
+0..100, bit 7 = charging). The `0x03` GetTargetInfo response carries **no battery**: the
+observed hardware reply had type 0 = `0x14` (20), type 1 = `00000001`, type 2 = classic MAC
+(`84ac60273ff58e01`), and further fields through type 12 = `"jl_sdk_ac697_publish"`; none
+matched the phone's 90% reading. `battery()` sends `0x03` and then `0xC1` about 80 ms later
+and collects every notification for the whole query window instead of stopping at the first
+reply — the `0x03` reply does not end the wait. Its `0x03` value is logged and ignored;
+only TLV type 0 of the `0xC1` reply supplies the battery number.
+
 ## Opcodes used by this project
 
 | Opcode | Name | Direction | Payload used |
@@ -61,8 +70,9 @@ Request payload is a 32-bit big-endian mask: `FF FF FF FF` (0xFFFFFFFF) asks for
 
 `0x03` GetTargetInfo is the app handshake: the OpenRCSP-SDK `PROTOCOL.md` (§8.1/§10.1) and both
 Python references send `0x03 FF FF FF FF 00` then `0xC1 FF FF FF FF` about 80 ms apart. The
-allowlist permits only that exact `0x03` payload. Battery parsing accepts either a `0xC1`
-GetAdvInfo reply (TLV type 0) or a `0x03` reply (TLV tag 1, older reference layout).
+allowlist permits only that exact `0x03` payload. The `0x03` reply carries no battery; the
+battery comes only from TLV type 0 of the `0xC1` GetAdvInfo reply, and `battery()` collects
+every notification in the query window (it does not stop at the first `0x03` reply).
 
 ANC mode triples (mode, scene, level), with the transparency quirk `(3,1,0)` sent as `(3,2,0)`:
 

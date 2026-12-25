@@ -79,6 +79,7 @@ class Device:
         self.loop = None
         self._loop = None
         self._pending = None
+        self._collected: list | None = None
         self._sequence = 0
         self._probe_replies: list[bytes] = []
         self._probe_active = False
@@ -578,6 +579,14 @@ class Device:
             self._probe_replies.append(bytes(data))
         if self.listen_mode:
             self._notification_count += 1
+        if self._collected is not None:
+            if self.notify_path is not None and path != self.notify_path:
+                return
+            matcher, _ = self._pending
+            value = matcher(data)
+            if value is not None:
+                self._collected.append(value)
+            return
         if self._pending is None:
             return
         if self.notify_path is not None and path != self.notify_path:
@@ -666,17 +675,21 @@ class Device:
         timeout: float | None = None,
         attempts: int = DEFAULT_QUERY_ATTEMPTS,
         follow_up=None,
+        collect_all=False,
     ):
         if self.write_path is None:
-            return None
+            return [] if collect_all else None
         if self.notify_path is None and not self.debug:
-            return None
+            return [] if collect_all else None
         wait = timeout if timeout is not None else self.timeout
-        result = None
+        result = [] if collect_all else None
         current_packet = packet
         current_follow_up = follow_up
         for attempt in range(1, attempts + 1):
+            collected = [] if collect_all else None
             self._pending = (matcher, None)
+            if collect_all:
+                self._collected = collected
             loop = GLib.MainLoop()
             self._loop = loop
             timed_out = [False]
@@ -697,17 +710,24 @@ class Device:
                 if current_follow_up is not None:
                     time.sleep(FOLLOW_UP_DELAY)
                     self._write(current_follow_up)
-                if self._pending[1] is None:
+                if collect_all:
+                    loop.run()
+                elif self._pending[1] is None:
                     loop.run()
             finally:
+                if collect_all:
+                    self._collected = None
                 if not timed_out[0]:
                     try:
                         GLib.source_remove(source_id)
                     except Exception:
                         pass
                 self._loop = None
-            result = self._pending[1]
-            if result is not None:
+            result = collected if collect_all else self._pending[1]
+            if collect_all:
+                if collected:
+                    break
+            elif result is not None:
                 break
             if attempt < attempts:
                 time.sleep(QUERY_RETRY_DELAY)
@@ -718,6 +738,10 @@ class Device:
                     current_follow_up = self._with_sequence(
                         follow_up, self._next_sequence()
                     )
+        if collect_all:
+            if not result:
+                self._debug("query: no matching notification before timeout")
+            return result
         if result is None:
             self._debug("query: no matching notification before timeout")
         return result
@@ -739,26 +763,56 @@ class Device:
         return packet
 
     def battery(self, timeout: float | None = None) -> int | None:
+        """Return the battery percent (0..100), or None.
+
+        Sends GetTargetInfo (0x03) then GetAdvInfo (0xC1) 80 ms later, and
+        collects every notification for the whole query window (the 0x03 reply
+        does not end the wait). The battery number comes only from TLV type 0
+        of the 0xC1 reply. Falls back to standard Battery 2a19 and BlueZ
+        Battery1.Percentage when no 0xC1 battery value is seen.
+        """
+
         def matcher(data: bytes):
             frame = protocol.parse_frame(data)
-            if frame is None:
+            if frame is None or frame.is_command or frame.status != 0:
                 return None
             if frame.opcode == protocol.OPCODE_GET_ADV_INFO:
-                if frame.is_command or frame.status != 0:
-                    return None
                 info = protocol.parse_adv_info(data)
-                if info is None or info.battery_level is None:
-                    return None
-                return info.battery_level
+                return ("adv", info) if info is not None else None
             if frame.opcode == protocol.OPCODE_GET_TARGET_INFO:
-                return protocol.parse_target_battery(data)
+                return ("target", protocol.parse_target_battery(data))
             return None
 
         result = None
         if self.write_path:
             first = protocol.encode_target_info_request(self._next_sequence())
             follow = protocol.encode_adv_info_request(self._next_sequence())
-            result = self._query(first, matcher, timeout, follow_up=follow)
+            replies = self._query(
+                first,
+                matcher,
+                timeout,
+                follow_up=follow,
+                collect_all=True,
+            ) or []
+            adv_logged = False
+            for kind, value in replies:
+                if kind == "target":
+                    self._log(
+                        f"battery: 0x03 reply parsed battery={value!r} "
+                        "(not a battery source, ignored)"
+                    )
+                elif kind == "adv":
+                    if not adv_logged:
+                        adv_logged = True
+                        self._log(
+                            f"battery: 0xC1 reply battery={value.battery_level!r} "
+                            f"charging={value.charging!r} "
+                            f"name={value.device_name!r} "
+                            f"language={value.language!r} "
+                            f"gaming={value.gaming_mode!r}"
+                        )
+                    if result is None and value.battery_level is not None:
+                        result = value.battery_level
         if result is None and self.battery_path:
             try:
                 char = dbus.Interface(
@@ -877,6 +931,7 @@ class Device:
         self.device_path = None
         self.device_props = None
         self._pending = None
+        self._collected = None
         self._loop = None
         self._connected_by_us = False
         self._signal = None

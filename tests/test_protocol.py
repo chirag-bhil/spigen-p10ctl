@@ -134,6 +134,25 @@ class TestParseAdvInfo(unittest.TestCase):
         "EF"
     )
 
+    GOLDEN_HARDWARE_SHAPED = (
+        "FEDCBA00C1000E000102005A"
+        "050150313000"
+        "020502"
+        "EF"
+    )
+    GOLDEN_HARDWARE_SHAPED_CHARGING = (
+        "FEDCBA00C1000E00010200DA"
+        "050150313000"
+        "020502"
+        "EF"
+    )
+    GOLDEN_HARDWARE_SHAPED_OUT_OF_RANGE = (
+        "FEDCBA00C1000E00010200E5"
+        "050150313000"
+        "020502"
+        "EF"
+    )
+
     def test_golden_battery_73_not_charging(self):
         info = protocol.parse_adv_info(bytes.fromhex(self.GOLDEN_RESPONSE_73))
         self.assertIsNotNone(info)
@@ -170,6 +189,36 @@ class TestParseAdvInfo(unittest.TestCase):
         self.assertEqual(info.device_name, "P10")
         self.assertEqual(info.language, "en")
         self.assertFalse(info.gaming_mode)
+
+    def test_golden_hardware_shaped_battery_90_gaming_on(self):
+        frame = bytes.fromhex(self.GOLDEN_HARDWARE_SHAPED)
+        info = protocol.parse_adv_info(frame)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.battery_level, 90)
+        self.assertFalse(info.charging)
+        self.assertEqual(info.device_name, "P10")
+        self.assertTrue(info.gaming_mode)
+        self.assertEqual(protocol.parse_battery(frame), 90)
+
+    def test_golden_hardware_shaped_battery_90_charging(self):
+        frame = bytes.fromhex(self.GOLDEN_HARDWARE_SHAPED_CHARGING)
+        info = protocol.parse_adv_info(frame)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.battery_level, 90)
+        self.assertTrue(info.charging)
+        self.assertEqual(info.device_name, "P10")
+        self.assertTrue(info.gaming_mode)
+        self.assertEqual(protocol.parse_battery(frame), 90)
+
+    def test_golden_hardware_shaped_out_of_range_ignored(self):
+        frame = bytes.fromhex(self.GOLDEN_HARDWARE_SHAPED_OUT_OF_RANGE)
+        info = protocol.parse_adv_info(frame)
+        self.assertIsNotNone(info)
+        self.assertIsNone(info.battery_level)
+        self.assertIsNone(info.charging)
+        self.assertEqual(info.device_name, "P10")
+        self.assertTrue(info.gaming_mode)
+        self.assertIsNone(protocol.parse_battery(frame))
 
     def test_alias_is_adv_info(self):
         self.assertIs(protocol.HardwareInfo, protocol.AdvInfo)

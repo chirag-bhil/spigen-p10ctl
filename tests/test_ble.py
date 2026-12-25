@@ -5,6 +5,7 @@ import io
 import os
 import sys
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -291,6 +292,21 @@ def cccd(char_path, value=b"\x01\x00", name="desc0000"):
             }
         }
     }
+
+
+def tlv(tag, value):
+    return bytes((len(value) + 1, tag)) + value
+
+
+def response_frame(opcode, payload=b"", sequence=1, status=0):
+    body = bytes((status, sequence)) + payload
+    return (
+        ble.protocol.FRAME_START
+        + bytes((0x00, opcode))
+        + len(body).to_bytes(2, "big")
+        + body
+        + ble.protocol.FRAME_END
+    )
 
 
 def tree(*parts):
@@ -890,14 +906,18 @@ class TestBleOpen(unittest.TestCase):
         try:
             captured = {}
 
-            def fake_query(packet, matcher, timeout=None, follow_up=None):
+            def fake_query(
+                packet, matcher, timeout=None, follow_up=None, collect_all=False
+            ):
                 captured["packet"] = packet
                 captured["matcher"] = matcher
                 captured["follow_up"] = follow_up
-                return None
+                captured["collect_all"] = collect_all
+                return [] if collect_all else None
 
             with mock.patch.object(dev, "_query", side_effect=fake_query):
                 dev.battery()
+            self.assertTrue(captured["collect_all"])
             self.assertEqual(
                 captured["packet"],
                 ble.protocol.encode_target_info_request(1),
@@ -915,12 +935,13 @@ class TestBleOpen(unittest.TestCase):
                 bytes.fromhex("FEDCBAC0C1000502FFFFFFFFEF"),
             )
             matcher = captured["matcher"]
-            self.assertEqual(
-                matcher(bytes.fromhex("FEDCBA00C100050001020049EF")), 73
-            )
-            self.assertEqual(
-                matcher(bytes.fromhex("FEDCBA000300050001020149EF")), 73
-            )
+            adv = matcher(bytes.fromhex("FEDCBA00C100050001020049EF"))
+            self.assertEqual(adv[0], "adv")
+            self.assertIsInstance(adv[1], ble.protocol.AdvInfo)
+            self.assertEqual(adv[1].battery_level, 73)
+            self.assertFalse(adv[1].charging)
+            target = matcher(bytes.fromhex("FEDCBA000300050001020149EF"))
+            self.assertEqual(target, ("target", 73))
             self.assertIsNone(
                 matcher(bytes.fromhex("FEDCBAC0C1000401020049EF"))
             )
@@ -935,6 +956,7 @@ class TestBleOpen(unittest.TestCase):
             with mock.patch.object(dev, "_query", side_effect=fake_query):
                 info = dev.hardware()
             self.assertIsInstance(info, ble.protocol.AdvInfo)
+            self.assertFalse(captured["collect_all"])
             self.assertIsNone(captured["follow_up"])
             self.assertEqual(
                 captured["packet"],
@@ -1126,6 +1148,146 @@ class TestBleOpen(unittest.TestCase):
         finally:
             dev_quiet.close()
 
+    def test_battery_collects_0xc1_after_0x03_reply(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            target_reply = response_frame(
+                ble.protocol.OPCODE_GET_TARGET_INFO,
+                tlv(0, b"\x14") + tlv(1, b"\x00\x00\x00\x01"),
+            )
+            adv_reply = bytes.fromhex(
+                "FEDCBA00C1000E000102005A050150313000020502EF"
+            )
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                if len(writes) == 1:
+                    reply = target_reply
+                elif len(writes) == 2:
+                    reply = adv_reply
+                else:
+                    return
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply},
+                    [],
+                    path=notify_path,
+                )
+
+            self.bus.on_write = on_write
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.battery()
+            report = err.getvalue()
+            self.assertEqual(result, 90)
+            self.assertEqual(len(writes), 2)
+            self.assertIn(
+                f"notification: {notify_path} hex={target_reply.hex()}",
+                report,
+            )
+            self.assertIn(
+                f"notification: {notify_path} hex={adv_reply.hex()}",
+                report,
+            )
+            self.assertIn(
+                "battery: 0x03 reply parsed battery=0 "
+                "(not a battery source, ignored)",
+                report,
+            )
+            self.assertIn(
+                "battery: 0xC1 reply battery=90 charging=False "
+                "name='P10' language=None gaming=True",
+                report,
+            )
+        finally:
+            dev.close()
+
+    def test_battery_0x03_reply_only_is_ignored(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            target_reply = response_frame(
+                ble.protocol.OPCODE_GET_TARGET_INFO,
+                tlv(0, b"\x14") + tlv(1, b"\x00\x00\x00\x01"),
+            )
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                if len(writes) == 1:
+                    dev._on_properties_changed(
+                        bluez.CHARACTERISTIC,
+                        {"Value": target_reply},
+                        [],
+                        path=notify_path,
+                    )
+
+            self.bus.on_write = on_write
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.battery()
+            report = err.getvalue()
+            self.assertIsNone(result)
+            self.assertIn(
+                "battery: 0x03 reply parsed battery=0 "
+                "(not a battery source, ignored)",
+                report,
+            )
+            self.assertNotIn("battery: 0xC1 reply", report)
+        finally:
+            dev.close()
+
+    def test_battery_collect_all_retries_only_when_nothing_collected(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.battery()
+            report = err.getvalue()
+            self.assertIsNone(result)
+            self.assertIn("query: attempt 1/2", report)
+            self.assertIn("query: attempt 2/2", report)
+            self.assertIn(
+                "query: no matching notification before timeout", report
+            )
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(
+                [call[3] for call in calls],
+                [
+                    ble.protocol.encode_target_info_request(1),
+                    ble.protocol.encode_adv_info_request(2),
+                    ble.protocol.encode_target_info_request(3),
+                    ble.protocol.encode_adv_info_request(4),
+                ],
+            )
+        finally:
+            dev.close()
 
     def test_start_notify_logs_and_enabled_cccd_skips_acquire(self):
         notify_path = f"{A2DP}/service0001/char0001"
@@ -1431,7 +1593,12 @@ class TestBleOpen(unittest.TestCase):
                 self._event = threading.Event()
 
             def run(self):
-                self._event.wait(2)
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if dev._collected:
+                        self._event.set()
+                        break
+                    time.sleep(0.005)
 
             def quit(self):
                 self._event.set()
