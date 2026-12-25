@@ -9,6 +9,7 @@ ADAPTER = "org.bluez.Adapter1"
 DEVICE = "org.bluez.Device1"
 SERVICE = "org.bluez.GattService1"
 CHARACTERISTIC = "org.bluez.GattCharacteristic1"
+GATT_DESCRIPTOR = "org.bluez.GattDescriptor1"
 BATTERY = "org.bluez.Battery1"
 BEARER_LE = "org.bluez.Bearer.LE1"
 BEARER_BREDR = "org.bluez.Bearer.BREDR1"
@@ -23,6 +24,7 @@ CHAR_NOTIFY_UUID = "0000ae02-0000-1000-8000-00805f9b34fb"
 CHAR_BATTERY_UUID = "00002a19-0000-1000-8000-00805f9b34fb"
 CHAR_RCSP_WRITE_UUID = "00000001-0000-1000-8000-00805f9b34fb"
 CHAR_RCSP_NOTIFY_UUID = "00000002-0000-1000-8000-00805f9b34fb"
+CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
 
 WRITE_PAIRS = (
     (SERVICE_RCSP_UUID, CHAR_RCSP_WRITE_UUID),
@@ -239,3 +241,39 @@ def bearer_info(interfaces) -> list[tuple[str, dict]]:
         if props is not None:
             result.append((iface, dict(props)))
     return result
+
+
+def find_cccd_path(objects, char_path: str | None) -> str | None:
+    """Return the CCCD descriptor path under a characteristic, if present."""
+    if not char_path:
+        return None
+    prefix = str(char_path).rstrip("/") + "/"
+    matches = []
+    for path, interfaces in objects.items():
+        path = str(path)
+        if not path.startswith(prefix):
+            continue
+        descriptor = interfaces.get(GATT_DESCRIPTOR)
+        if not descriptor:
+            continue
+        if uuid_matches(str(descriptor.get("UUID", "")), CCCD_UUID):
+            matches.append(path)
+    if not matches:
+        return None
+    matches.sort()
+    return matches[0]
+
+
+def cccd_enabled(value) -> bool | None:
+    """Map a CCCD value to enabled/disabled/unknown (None)."""
+    if value is None:
+        return None
+    try:
+        raw = bytes(value)
+    except (TypeError, ValueError):
+        return None
+    if raw == b"\x01\x00":
+        return True
+    if raw == b"\x00\x00":
+        return False
+    return None

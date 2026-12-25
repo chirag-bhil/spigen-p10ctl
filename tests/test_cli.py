@@ -20,6 +20,9 @@ class FakeDevice:
         self.calls = []
         self.opened = False
         self.closed = False
+        self.debug = False
+        self.listen_mode = False
+        self.notifications = 0
 
     def open(self):
         self.opened = True
@@ -43,6 +46,10 @@ class FakeDevice:
         self.calls.append(("hardware",))
         return self.hardware_info
 
+    def listen(self, seconds):
+        self.calls.append(("listen", seconds))
+        return self.notifications
+
 
 def run_main(argv, device):
     def factory(address, timeout):
@@ -64,8 +71,35 @@ class TestCli(unittest.TestCase):
             text=True,
         )
         self.assertEqual(result.returncode, 0)
-        for name in ("anc", "battery", "gaming", "status"):
+        for name in ("anc", "battery", "gaming", "status", "listen"):
             self.assertIn(name, result.stdout)
+
+    def test_listen_help_subprocess(self):
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "listen", "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("SECONDS", result.stdout)
+
+    def test_listen_dispatch_sets_mode_and_debug(self):
+        device = FakeDevice()
+        code, _out, _err = run_main(["listen", "5"], device)
+        self.assertEqual(code, 0)
+        self.assertTrue(device.debug)
+        self.assertTrue(device.listen_mode)
+        self.assertIn(("listen", 5.0), device.calls)
+        self.assertTrue(device.closed)
+
+    def test_default_timeout_is_7s(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["battery"])
+        self.assertEqual(args.timeout, 7.0)
+        args = parser.parse_args(["--timeout", "2.5", "listen", "5"])
+        self.assertEqual(args.timeout, 2.5)
+        self.assertEqual(args.seconds, 5.0)
 
     def test_anc(self):
         device = FakeDevice()

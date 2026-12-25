@@ -24,9 +24,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=3.0,
+        default=7.0,
         metavar="SECONDS",
-        help="BLE response timeout in seconds (default: 3.0)",
+        help="BLE response timeout in seconds (default: 7.0)",
     )
     parser.add_argument(
         "--debug",
@@ -46,6 +46,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("status", help="show ANC, battery and gaming mode")
 
+    listen_parser = subparsers.add_parser(
+        "listen", help="print notifications for a number of seconds without writing"
+    )
+    listen_parser.add_argument(
+        "seconds",
+        type=float,
+        metavar="SECONDS",
+        help="how many seconds to listen",
+    )
+
     return parser
 
 
@@ -64,9 +74,15 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
     device = None
     try:
         device = device_factory(args.address, args.timeout)
-        if args.debug:
+        if args.debug or args.command == "listen":
             device.debug = True
+        if args.command == "listen":
+            device.listen_mode = True
         device.open()
+
+        if args.command == "listen":
+            device.listen(args.seconds)
+            return 0
 
         if args.command == "anc":
             device.anc(args.profile)

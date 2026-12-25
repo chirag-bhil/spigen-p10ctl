@@ -286,6 +286,46 @@ class TestBluezHelpers(unittest.TestCase):
         )
         self.assertEqual(bluez.bearer_info({bluez.DEVICE: {"Connected": True}}), [])
 
+    def test_find_cccd_path(self):
+        char_path = f"{A2DP}/service0000/char0000"
+        cccd_path = f"{char_path}/desc0000"
+        objects = tree(
+            dev(A2DP),
+            chars(A2DP, (RCSP_NOTIFY, ["notify"])),
+            {cccd_path: {bluez.GATT_DESCRIPTOR: {"UUID": bluez.CCCD_UUID}}},
+        )
+        self.assertEqual(bluez.find_cccd_path(objects, char_path), cccd_path)
+        self.assertIsNone(bluez.find_cccd_path(objects, f"{A2DP}/other/char"))
+        self.assertIsNone(bluez.find_cccd_path(objects, None))
+
+    def test_find_cccd_path_ignores_other_descriptors(self):
+        char_path = f"{A2DP}/service0000/char0000"
+        objects = tree(
+            dev(A2DP),
+            chars(A2DP, (RCSP_NOTIFY, ["notify"])),
+            {
+                f"{char_path}/desc0000": {
+                    bluez.GATT_DESCRIPTOR: {
+                        "UUID": "00002901-0000-1000-8000-00805f9b34fb"
+                    }
+                },
+                f"{A2DP}/service0001/char0001/desc0000": {
+                    bluez.GATT_DESCRIPTOR: {"UUID": bluez.CCCD_UUID}
+                },
+            },
+        )
+        self.assertIsNone(bluez.find_cccd_path(objects, char_path))
+
+    def test_cccd_enabled(self):
+        self.assertTrue(bluez.cccd_enabled(b"\x01\x00"))
+        self.assertTrue(bluez.cccd_enabled([1, 0]))
+        self.assertFalse(bluez.cccd_enabled(b"\x00\x00"))
+        self.assertFalse(bluez.cccd_enabled([0, 0]))
+        self.assertIsNone(bluez.cccd_enabled(b"\x02\x00"))
+        self.assertIsNone(bluez.cccd_enabled(b"\x01"))
+        self.assertIsNone(bluez.cccd_enabled(b""))
+        self.assertIsNone(bluez.cccd_enabled(None))
+
 
 if __name__ == "__main__":
     unittest.main()

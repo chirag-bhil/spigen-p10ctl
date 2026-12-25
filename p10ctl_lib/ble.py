@@ -1,5 +1,7 @@
 """BlueZ D-Bus BLE transport for the Spigen SA-HP P10."""
 
+import os
+import select
 import sys
 import threading
 import time
@@ -18,12 +20,15 @@ from .bluez import (
     CHAR_WRITE_UUID,
     CHARACTERISTIC,
     DEVICE,
+    GATT_DESCRIPTOR,
     OBJECT_MANAGER,
     PROPERTIES,
     WRITE_FLAGS,
     bearer_info,
+    cccd_enabled,
     discover_characteristics,
     find_adapter,
+    find_cccd_path,
     find_device_candidates,
     has_write_char,
     list_characteristics,
@@ -36,6 +41,9 @@ SERVICES_TIMEOUT = 15.0
 SCAN_TIMEOUT = 10.0
 POLL_INTERVAL = 0.25
 MIN_WRITE_INTERVAL = 0.05
+QUERY_RETRY_DELAY = 0.2
+DEFAULT_TIMEOUT = 7.0
+DEFAULT_QUERY_ATTEMPTS = 2
 
 
 class BleError(RuntimeError):
@@ -43,10 +51,16 @@ class BleError(RuntimeError):
 
 
 class Device:
-    def __init__(self, address: str | None = None, timeout: float = 3.0, debug: bool = False):
+    def __init__(
+        self,
+        address: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+        debug: bool = False,
+    ):
         self.address = address
         self.timeout = timeout
         self.debug = debug
+        self.listen_mode = False
         self.bus = None
         self.manager = None
         self.device_path = None
@@ -63,9 +77,17 @@ class Device:
         self._sequence = 1
         self._connected_by_us = False
         self._signal = None
+        self._notify_fd: int | None = None
+        self._notify_thread: threading.Thread | None = None
+        self._notify_stop = threading.Event()
+        self._notification_count = 0
 
     def _debug(self, message: str) -> None:
         if self.debug:
+            print(f"p10ctl: {message}", file=sys.stderr)
+
+    def _log(self, message: str) -> None:
+        if self.debug or self.listen_mode:
             print(f"p10ctl: {message}", file=sys.stderr)
 
     @staticmethod
@@ -342,18 +364,105 @@ class Device:
         except Exception as error:
             self._debug(f"diagnostic report failed: {error}")
 
-    def _start_notify(self) -> None:
+    def _verify_cccd(self) -> bool | None:
+        try:
+            objects = self.manager.GetManagedObjects()
+        except Exception as error:
+            self._debug(f"notify: CCCD lookup failed: {error}")
+            return None
+        cccd_path = find_cccd_path(objects, self.notify_path)
+        if cccd_path is None:
+            self._debug(f"notify: CCCD not found for {self.notify_path}")
+            return None
+        try:
+            props_iface = dbus.Interface(
+                self.bus.get_object(BLUEZ, cccd_path), PROPERTIES
+            )
+            value = props_iface.Get(GATT_DESCRIPTOR, "Value")
+            raw = bytes(value)
+        except Exception as error:
+            self._debug(f"notify: CCCD {cccd_path} read failed: {error}")
+            return None
+        enabled = cccd_enabled(raw)
+        if enabled is True:
+            self._debug(f"notify: CCCD {cccd_path} = 01 00 (enabled)")
+        elif enabled is False:
+            self._debug(f"notify: CCCD {cccd_path} = 00 00 (DISABLED)")
+        else:
+            self._debug(f"notify: CCCD {cccd_path} = {raw.hex(' ')} (unknown)")
+        return enabled
+
+    def _notify_fd_reader(self, fd: int, path: str | None) -> None:
+        while not self._notify_stop.is_set():
+            try:
+                readable, _, _ = select.select([fd], [], [], 0.1)
+            except (OSError, ValueError):
+                break
+            if not readable:
+                continue
+            try:
+                data = os.read(fd, 512)
+            except OSError:
+                break
+            if not data:
+                break
+            self._handle_notification(path, data)
+
+    def _acquire_notify(self) -> bool:
         try:
             notify_iface = dbus.Interface(
                 self.bus.get_object(BLUEZ, self.notify_path), CHARACTERISTIC
             )
-            notify_iface.StartNotify()
+            fd, mtu = notify_iface.AcquireNotify({})
+            fd_num = getattr(fd, "take", lambda: fd)()
+            self._debug(f"notify: AcquireNotify ok fd={fd_num} mtu={mtu}")
+        except Exception as error:
+            self._debug(f"notify: AcquireNotify failed: {error}")
+            return False
+        self._notify_fd = fd_num
+        self._notify_stop.clear()
+        thread = threading.Thread(
+            target=self._notify_fd_reader,
+            args=(fd_num, self.notify_path),
+            name="p10ctl-notify",
+            daemon=True,
+        )
+        self._notify_thread = thread
+        thread.start()
+        return True
+
+    def _start_notify(self) -> bool:
+        started = False
+        try:
+            notify_iface = dbus.Interface(
+                self.bus.get_object(BLUEZ, self.notify_path), CHARACTERISTIC
+            )
+            result = notify_iface.StartNotify()
+            self._debug(f"notify: StartNotify() -> {result!r}")
+            started = True
         except dbus.DBusException as error:
             if (
-                not self._is_dbus_error(error, "AlreadyNotifying")
-                and "Already notifying" not in str(error)
+                self._is_dbus_error(error, "AlreadyNotifying")
+                or "Already notifying" in str(error)
             ):
-                raise
+                self._debug(
+                    "notify: StartNotify() AlreadyNotifying "
+                    f"(treated as subscribed): {error}"
+                )
+                started = True
+            else:
+                self._debug(f"notify: StartNotify() failed: {error}")
+                started = False
+
+        cccd = self._verify_cccd()
+        if started and cccd is True:
+            return True
+        if self._acquire_notify():
+            return True
+        self._debug(
+            "notify: no subscription (StartNotify and AcquireNotify both failed)"
+        )
+        return False
 
     def open(self) -> None:
         DBusGMainLoop(set_as_default=True)
@@ -385,11 +494,33 @@ class Device:
             "disconnected; see README)"
         )
 
-    def _on_properties_changed(self, interface, changed, invalidated, path=None):
-        if interface != CHARACTERISTIC or "Value" not in changed:
-            return
-        data = bytes(changed["Value"])
-        self._debug(f"notification: {path} hex={data.hex()}")
+    def listen(self, seconds: float) -> int:
+        self._notification_count = 0
+        loop = GLib.MainLoop()
+        self._loop = loop
+
+        def on_timeout():
+            if self._loop is not None:
+                self._loop.quit()
+            return False
+
+        source_id = GLib.timeout_add(max(1, int(seconds * 1000)), on_timeout)
+        try:
+            loop.run()
+        finally:
+            try:
+                GLib.source_remove(source_id)
+            except Exception:
+                pass
+            self._loop = None
+        count = self._notification_count
+        self._log(f"listen: {count} notification(s) in {seconds}s")
+        return count
+
+    def _handle_notification(self, path: str | None, data: bytes) -> None:
+        self._log(f"notification: {path} hex={data.hex()}")
+        if self.listen_mode:
+            self._notification_count += 1
         if self._pending is None:
             return
         if self.notify_path is not None and path != self.notify_path:
@@ -399,7 +530,29 @@ class Device:
         if value is not None:
             self._pending = (matcher, value)
             if self._loop is not None:
-                self._loop.quit()
+                loop = self._loop
+                if threading.current_thread() is threading.main_thread():
+                    loop.quit()
+                else:
+                    idle_add = getattr(GLib, "idle_add", None)
+                    if callable(idle_add):
+                        idle_add(loop.quit)
+                    else:
+                        loop.quit()
+
+    def _on_properties_changed(self, interface, changed, invalidated, path=None):
+        if interface == DEVICE:
+            if self.listen_mode:
+                for key in ("Connected", "ServicesResolved"):
+                    if key in changed:
+                        self._log(
+                            f"device property: {key}={bool(changed[key])}"
+                        )
+            return
+        if interface != CHARACTERISTIC or "Value" not in changed:
+            return
+        data = bytes(changed["Value"])
+        self._handle_notification(path, data)
 
     def _next_sequence(self) -> int:
         self._sequence = (self._sequence % 255) + 1
@@ -442,45 +595,59 @@ class Device:
                 )
                 characteristic = dbus.Interface(obj, CHARACTERISTIC)
                 self._last_write_at = time.monotonic()
-                characteristic.WriteValue(
+                result = characteristic.WriteValue(
                     dbus.ByteArray(packet), {"type": dbus.String(write_type)}
                 )
+                self._debug(f"write: WriteValue returned {result!r}")
             except dbus.DBusException as error:
                 raise BleError(f"write failed: {error}") from error
 
-    def _query(self, packet: bytes, matcher, timeout: float | None = None):
+    def _query(
+        self,
+        packet: bytes,
+        matcher,
+        timeout: float | None = None,
+        attempts: int = DEFAULT_QUERY_ATTEMPTS,
+    ):
         if self.write_path is None:
             return None
         if self.notify_path is None and not self.debug:
             return None
-        self._pending = (matcher, None)
-        loop = GLib.MainLoop()
-        self._loop = loop
-        timed_out = [False]
-
-        def on_timeout():
-            timed_out[0] = True
-            if self._loop is not None:
-                self._loop.quit()
-            return False
-
         wait = timeout if timeout is not None else self.timeout
-        self._debug(
-            f"query: waiting up to {wait:.1f}s (notify={self.notify_path or 'none'})"
-        )
-        source_id = GLib.timeout_add(int(wait * 1000), on_timeout)
-        try:
-            self._write(packet)
-            if self._pending[1] is None:
-                loop.run()
-        finally:
-            if not timed_out[0]:
-                try:
-                    GLib.source_remove(source_id)
-                except Exception:
-                    pass
-            self._loop = None
-        result = self._pending[1]
+        result = None
+        for attempt in range(1, attempts + 1):
+            self._pending = (matcher, None)
+            loop = GLib.MainLoop()
+            self._loop = loop
+            timed_out = [False]
+
+            def on_timeout():
+                timed_out[0] = True
+                if self._loop is not None:
+                    self._loop.quit()
+                return False
+
+            self._debug(
+                f"query: attempt {attempt}/{attempts}, waiting up to {wait:.1f}s "
+                f"(notify={self.notify_path or 'none'})"
+            )
+            source_id = GLib.timeout_add(int(wait * 1000), on_timeout)
+            try:
+                self._write(packet)
+                if self._pending[1] is None:
+                    loop.run()
+            finally:
+                if not timed_out[0]:
+                    try:
+                        GLib.source_remove(source_id)
+                    except Exception:
+                        pass
+                self._loop = None
+            result = self._pending[1]
+            if result is not None:
+                break
+            if attempt < attempts:
+                time.sleep(QUERY_RETRY_DELAY)
         if result is None:
             self._debug("query: no matching notification before timeout")
         return result
@@ -561,6 +728,18 @@ class Device:
         return result if result is not None else protocol.AdvInfo()
 
     def close(self) -> None:
+        self._notify_stop.set()
+        thread = self._notify_thread
+        self._notify_thread = None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+        fd = self._notify_fd
+        self._notify_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if self.bus is None and self.device_path is None:
             return
         if self.bus is not None and self.notify_path:
@@ -595,5 +774,7 @@ class Device:
         self._loop = None
         self._connected_by_us = False
         self._signal = None
+        self._notification_count = 0
+        self.listen_mode = False
         self.bus = None
         self.manager = None

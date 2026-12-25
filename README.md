@@ -71,14 +71,22 @@ From a checkout:
 
 # show battery and gaming mode
 ./p10ctl status
+
+# listen for notifications for 10 seconds without writing anything
+./p10ctl listen 10
 ```
 
 Pass `--address AA:BB:CC:DD:EE:FF` to select a specific headphone and `--timeout SECONDS` to
-change the BLE response timeout (default 3 seconds).
+change the BLE response timeout (default 7 seconds).
 Add `--debug` to print BlueZ discovery progress and, when something fails, a diagnostic report.
 It also prints every GATT service and characteristic (UUID + Flags), the chosen write/notify
-characteristic, the hex of each written frame (with its write type), and the hex of every
-notification received.
+characteristic, the hex of each written frame (with its write type), the result of
+`WriteValue`, the CCCD subscription state (`notify: CCCD <path> = 01 00 (enabled)` /
+`(DISABLED)`), StartNotify/AcquireNotify results, and the hex of every notification received.
+
+`p10ctl listen SECONDS` subscribes like the normal commands but sends no frames at all: it prints
+every GATT characteristic `Value` notification from any path plus `Connected` /
+`ServicesResolved` device property changes, then a final notification count.
 
 ANC is write-only: the headphones do not report the active profile, so `status` shows it as
 unknown. Battery level, charging state and gaming mode come from the device's `0xC1` GetAdvInfo
@@ -89,8 +97,8 @@ user, not with `sudo`.
 
 Writes are limited to the documented RCSP frames by an allowlist in code: unknown opcodes and
 arbitrary payloads are refused before any D-Bus call. Writes are rate-limited (at least 50 ms
-apart, one in flight at a time), and read-only commands never write. See
-[docs/PROTOCOL.md](docs/PROTOCOL.md) for the full protocol and hard limits.
+apart, one in flight at a time), and read-only commands never write; `p10ctl listen` sends no
+writes at all. See [docs/PROTOCOL.md](docs/PROTOCOL.md) for the full protocol and hard limits.
 
 ## Tests
 
