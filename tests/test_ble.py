@@ -684,8 +684,7 @@ class TestBleOpen(unittest.TestCase):
         try:
             self.sleep_mock.reset_mock()
             frames = [
-                ble.protocol.encode_battery_request(1),
-                ble.protocol.encode_hardware_request(1),
+                ble.protocol.encode_adv_info_request(1),
                 ble.protocol.encode_gaming(True, 1),
                 ble.protocol.encode_gaming(False, 1),
                 ble.protocol.encode_anc("deep", 1),
@@ -811,6 +810,65 @@ class TestBleOpen(unittest.TestCase):
             dev._write(ble.protocol.encode_gaming(True, 1))
         self.assertEqual(self.bus.calls, [])
 
+    def test_battery_and_hardware_matchers_accept_only_0xc1_responses(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            captured = {}
+
+            def fake_query(packet, matcher, timeout=None):
+                captured["packet"] = packet
+                captured["matcher"] = matcher
+                return None
+
+            with mock.patch.object(dev, "_query", side_effect=fake_query):
+                dev.battery()
+            self.assertEqual(
+                captured["packet"],
+                bytes.fromhex("FEDCBAC0C1000502FFFFFFFFEF"),
+            )
+            matcher = captured["matcher"]
+            self.assertEqual(
+                matcher(bytes.fromhex("FEDCBA00C100050001020049EF")), 73
+            )
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBAC0C1000401020049EF"))
+            )
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBA00C000050001020049EF"))
+            )
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBA00C100050101020049EF"))
+            )
+
+            with mock.patch.object(dev, "_query", side_effect=fake_query):
+                info = dev.hardware()
+            self.assertIsInstance(info, ble.protocol.AdvInfo)
+            self.assertEqual(
+                captured["packet"],
+                bytes.fromhex("FEDCBAC0C1000503FFFFFFFFEF"),
+            )
+            matcher = captured["matcher"]
+            info = matcher(bytes.fromhex("FEDCBA00C1000500010200C9EF"))
+            self.assertEqual(info.battery_level, 73)
+            self.assertTrue(info.charging)
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBAC0C1000401020049EF"))
+            )
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBA00C000050001020049EF"))
+            )
+            self.assertIsNone(
+                matcher(bytes.fromhex("FEDCBA00C100050101020049EF"))
+            )
+        finally:
+            dev.close()
+
     def test_notification_debug_and_pending_match(self):
         notify_path = f"{A2DP}/service0001/char0001"
         other_path = f"{A2DP}/service0000/char0000"
@@ -818,7 +876,7 @@ class TestBleOpen(unittest.TestCase):
         dev.notify_path = notify_path
         loop = mock.Mock()
         dev._loop = loop
-        response = ble.protocol.pack_rcsp(0x03, bytes((2, 1, 73)), 1)
+        response = bytes.fromhex("FEDCBA00C100050001020049EF")
         dev._pending = (ble.protocol.parse_battery, None)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
@@ -833,6 +891,73 @@ class TestBleOpen(unittest.TestCase):
         self.assertIn(f"notification: {other_path} hex=0102", report)
         self.assertEqual(dev._pending[1], 73)
         self.assertTrue(loop.quit.called)
+
+    def test_notification_ignores_command_layout_and_wrong_opcode(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        dev = ble.Device(debug=True)
+        dev.notify_path = notify_path
+        loop = mock.Mock()
+        dev._loop = loop
+        dev._pending = (ble.protocol.parse_battery, None)
+        rejected = [
+            # 0xC1 command layout, not a response
+            bytes.fromhex("FEDCBAC0C1000401020049EF"),
+            # response with the wrong opcode
+            bytes.fromhex("FEDCBA00C000050001020049EF"),
+            # response with nonzero status
+            bytes.fromhex("FEDCBA00C100050101020049EF"),
+        ]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            for data in rejected:
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC, {"Value": data}, [], path=notify_path
+                )
+        self.assertIsNone(dev._pending[1])
+        self.assertFalse(loop.quit.called)
+        self.assertIn(
+            f"notification: {notify_path} hex={rejected[1].hex()}",
+            err.getvalue(),
+        )
+
+    def test_queries_write_0xc1_all_types_request(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            self.bus.calls.clear()
+            with contextlib.redirect_stderr(io.StringIO()):
+                dev.battery()
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                calls[0][3],
+                bytes.fromhex("FEDCBAC0C1000502FFFFFFFFEF"),
+            )
+            self.assertEqual(
+                calls[0][3],
+                ble.protocol.encode_adv_info_request(2),
+            )
+            with contextlib.redirect_stderr(io.StringIO()):
+                info = dev.hardware()
+            self.assertIsInstance(info, ble.protocol.AdvInfo)
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[1][3],
+                ble.protocol.encode_adv_info_request(3),
+            )
+        finally:
+            dev.close()
 
     def test_battery_without_notify_writes_only_under_debug(self):
         self._add(
@@ -852,7 +977,7 @@ class TestBleOpen(unittest.TestCase):
             self.assertEqual(len(calls), 1)
             self.assertEqual(
                 calls[0][3],
-                ble.protocol.encode_battery_request(dev_debug._sequence),
+                ble.protocol.encode_adv_info_request(dev_debug._sequence),
             )
         finally:
             dev_debug.close()

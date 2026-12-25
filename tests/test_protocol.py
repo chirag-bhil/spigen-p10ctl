@@ -57,76 +57,175 @@ class TestGaming(unittest.TestCase):
 
 
 class TestRequests(unittest.TestCase):
-    def test_battery_request(self):
+    def test_adv_info_request_golden(self):
         self.assertEqual(
-            protocol.encode_battery_request(1),
-            bytes.fromhex("FEDCBAC003000601FFFFFFFF00EF"),
-        )
-
-    def test_hardware_request(self):
-        self.assertEqual(
-            protocol.encode_hardware_request(1),
+            protocol.encode_adv_info_request(1),
             bytes.fromhex("FEDCBAC0C1000501FFFFFFFFEF"),
         )
 
-
-class TestParseBattery(unittest.TestCase):
-    def test_valid_level(self):
-        frame = protocol.pack_rcsp(0x03, bytes((2, 1, 73)), 1)
-        self.assertEqual(protocol.parse_battery(frame), 73)
-
-    def test_out_of_range_level(self):
-        frame = protocol.pack_rcsp(0x03, bytes((2, 1, 150)), 1)
-        self.assertIsNone(protocol.parse_battery(frame))
-
-    def test_wrong_opcode(self):
-        self.assertIsNone(protocol.parse_battery(protocol.pack_rcsp(0xC1, b"", 1)))
-
-    def test_empty(self):
-        self.assertIsNone(protocol.parse_battery(b""))
-
-
-class TestParseHardwareInfo(unittest.TestCase):
-    @staticmethod
-    def _golden_data(gaming_value: int = 2) -> bytes:
-        header = bytes(13)
-        name = b"P10\0"
-        keys = bytes((7, 1, 3, 5, 5, 2))
-        firmware = b"1.2.3\0"
-        return (
-            header
-            + bytes((len(name) + 1, 1))
-            + name
-            + bytes((len(keys) + 1, 2))
-            + keys
-            + bytes((2, 5, gaming_value))
-            + bytes((len(firmware) + 1, 9))
-            + firmware
-            + b"\xef"
+    def test_adv_info_request_custom_mask(self):
+        self.assertEqual(
+            protocol.encode_adv_info_request(2, 0x00000005),
+            bytes.fromhex("FEDCBAC0C100050200000005EF"),
         )
 
-    def test_golden_gaming_on(self):
-        info = protocol.parse_hardware_info(self._golden_data(2))
-        self.assertEqual(info.device_name, "P10")
-        self.assertEqual(info.firmware, "1.2.3")
-        self.assertTrue(info.gaming_mode)
 
-    def test_golden_gaming_off(self):
-        info = protocol.parse_hardware_info(self._golden_data(1))
+class TestParseFrame(unittest.TestCase):
+    GOLDEN_REQUEST = bytes.fromhex("FEDCBAC0C1000501FFFFFFFFEF")
+    GOLDEN_RESPONSE = bytes.fromhex("FEDCBA00C100050001020049EF")
+
+    def test_golden_command_frame(self):
+        frame = protocol.parse_frame(self.GOLDEN_REQUEST)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.flags, 0xC0)
+        self.assertEqual(frame.opcode, protocol.OPCODE_GET_ADV_INFO)
+        self.assertIsNone(frame.status)
+        self.assertEqual(frame.sequence, 1)
+        self.assertEqual(frame.payload, b"\xff\xff\xff\xff")
+        self.assertTrue(frame.is_command)
+
+    def test_golden_response_frame(self):
+        frame = protocol.parse_frame(self.GOLDEN_RESPONSE)
+        self.assertIsNotNone(frame)
+        self.assertEqual(frame.flags, 0x00)
+        self.assertEqual(frame.opcode, protocol.OPCODE_GET_ADV_INFO)
+        self.assertEqual(frame.status, 0)
+        self.assertEqual(frame.sequence, 1)
+        self.assertEqual(frame.payload, bytes.fromhex("020049"))
+        self.assertFalse(frame.is_command)
+
+    def test_malformed_frames_rejected(self):
+        cases = [
+            b"",
+            b"\xfe\xdc\xba",
+            bytes.fromhex("FEDCBA00C10005"),  # truncated
+            bytes.fromhex("FFDCBA00C100050001020049EF"),  # bad magic
+            bytes.fromhex("FEDCBA00C100050001020049EE"),  # bad end
+            bytes.fromhex("FEDCBA00C100060001020049EF"),  # bad length
+            bytes.fromhex("FEDCBA00C1000000EF"),  # command without sequence
+            bytes.fromhex("FEDCBA00C1000100EF"),  # response without sequence
+        ]
+        for data in cases:
+            with self.subTest(data=data.hex()):
+                self.assertIsNone(protocol.parse_frame(data))
+
+    def test_non_bytes_rejected(self):
+        self.assertIsNone(protocol.parse_frame(None))
+        self.assertIsNone(protocol.parse_frame("FEDCBA"))
+
+
+class TestParseAdvInfo(unittest.TestCase):
+    GOLDEN_RESPONSE_73 = "FEDCBA00C100050001020049EF"
+    GOLDEN_RESPONSE_CHARGING = "FEDCBA00C1000500010200C9EF"
+    GOLDEN_MULTI = (
+        "FEDCBA00C100180007"
+        "050150313000"
+        "0702070103050502"
+        "020502"
+        "0409656E00"
+        "EF"
+    )
+    GOLDEN_MULTI_OFF = (
+        "FEDCBA00C100180007"
+        "050150313000"
+        "0702070103050502"
+        "020501"
+        "0409656E00"
+        "EF"
+    )
+
+    def test_golden_battery_73_not_charging(self):
+        info = protocol.parse_adv_info(bytes.fromhex(self.GOLDEN_RESPONSE_73))
+        self.assertIsNotNone(info)
+        self.assertEqual(info.battery_level, 73)
+        self.assertFalse(info.charging)
+        self.assertEqual(
+            protocol.parse_battery(bytes.fromhex(self.GOLDEN_RESPONSE_73)), 73
+        )
+
+    def test_golden_battery_73_charging(self):
+        info = protocol.parse_adv_info(
+            bytes.fromhex(self.GOLDEN_RESPONSE_CHARGING)
+        )
+        self.assertIsNotNone(info)
+        self.assertEqual(info.battery_level, 73)
+        self.assertTrue(info.charging)
+        self.assertEqual(
+            protocol.parse_battery(bytes.fromhex(self.GOLDEN_RESPONSE_CHARGING)),
+            73,
+        )
+
+    def test_golden_multi_tlv_gaming_on(self):
+        info = protocol.parse_adv_info(bytes.fromhex(self.GOLDEN_MULTI))
+        self.assertIsNotNone(info)
+        self.assertEqual(info.device_name, "P10")
+        self.assertEqual(info.language, "en")
+        self.assertTrue(info.gaming_mode)
+        self.assertIsNone(info.battery_level)
+        self.assertIsNone(info.charging)
+
+    def test_golden_multi_tlv_gaming_off(self):
+        info = protocol.parse_adv_info(bytes.fromhex(self.GOLDEN_MULTI_OFF))
+        self.assertIsNotNone(info)
+        self.assertEqual(info.device_name, "P10")
+        self.assertEqual(info.language, "en")
         self.assertFalse(info.gaming_mode)
 
-    def test_empty(self):
-        info = protocol.parse_hardware_info(b"")
+    def test_alias_is_adv_info(self):
+        self.assertIs(protocol.HardwareInfo, protocol.AdvInfo)
+
+    def test_rejects_command_layout(self):
+        command = protocol.pack_rcsp(0xC1, bytes.fromhex("020049"), 1)
+        self.assertIsNone(protocol.parse_adv_info(command))
+        self.assertIsNone(protocol.parse_battery(command))
+
+    def test_rejects_wrong_opcode(self):
+        frame = bytes.fromhex("FEDCBA00C000050001020049EF")
+        self.assertIsNone(protocol.parse_adv_info(frame))
+        self.assertIsNone(protocol.parse_battery(frame))
+
+    def test_rejects_nonzero_status(self):
+        frame = bytes.fromhex("FEDCBA00C100050101020049EF")
+        self.assertIsNone(protocol.parse_adv_info(frame))
+        self.assertIsNone(protocol.parse_battery(frame))
+
+    def test_malformed_tlv_breaks_cleanly(self):
+        truncated = bytes.fromhex("FEDCBA00C100050001030049EF")
+        info = protocol.parse_adv_info(truncated)
+        self.assertIsNotNone(info)
+        self.assertIsNone(info.battery_level)
+        self.assertIsNone(protocol.parse_battery(truncated))
+
+        # A valid leading TLV survives a malformed trailing one.
+        partial = bytes.fromhex("FEDCBA00C1000700010200490201EF")
+        info = protocol.parse_adv_info(partial)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.battery_level, 73)
         self.assertIsNone(info.device_name)
-        self.assertIsNone(info.firmware)
-        self.assertIsNone(info.gaming_mode)
+
+        zero_length = bytes.fromhex("FEDCBA00C100050001000049EF")
+        info = protocol.parse_adv_info(zero_length)
+        self.assertIsNotNone(info)
+        self.assertIsNone(info.battery_level)
+
+    def test_out_of_range_battery_ignored(self):
+        frame = bytes.fromhex("FEDCBA00C1000500010200E5EF")
+        info = protocol.parse_adv_info(frame)
+        self.assertIsNotNone(info)
+        self.assertIsNone(info.battery_level)
+        self.assertIsNone(info.charging)
+        self.assertIsNone(protocol.parse_battery(frame))
+
+    def test_empty_and_garbage(self):
+        self.assertIsNone(protocol.parse_adv_info(b""))
+        self.assertIsNone(protocol.parse_battery(b""))
+        self.assertIsNone(protocol.parse_adv_info(b"not a frame"))
 
 
 class TestValidateWriteFrame(unittest.TestCase):
     def test_all_encoders_are_allowed(self):
         frames = [
-            protocol.encode_battery_request(),
-            protocol.encode_hardware_request(),
+            protocol.encode_adv_info_request(),
             protocol.encode_gaming(True),
             protocol.encode_gaming(False),
         ]
@@ -152,8 +251,44 @@ class TestValidateWriteFrame(unittest.TestCase):
         protocol.validate_write_frame(bytearray(frame))
         self.assertTrue(protocol.is_allowed_frame(bytearray(frame)))
 
+    def test_removed_0x03_opcode_is_refused(self):
+        frame = protocol.pack_rcsp(0x03, b"\xff\xff\xff\xff\x00", 1)
+        with self.assertRaises(protocol.FrameRefused) as ctx:
+            protocol.validate_write_frame(frame)
+        self.assertIn("0x03", str(ctx.exception))
+        self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_system_operation_0xc5_refused_with_clear_reason(self):
+        for payload in (b"", b"\x01", b"\x02", b"\x01\x00"):
+            frame = protocol.pack_rcsp(0xC5, payload, 1)
+            with self.subTest(payload=payload.hex()):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
+                    protocol.validate_write_frame(frame)
+                message = str(ctx.exception)
+                self.assertIn("0xC5", message)
+                self.assertIn("SystemOperation", message)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_sleep_timer_refused_with_clear_reason(self):
+        frame = protocol.pack_rcsp(0xFF, bytes.fromhex("140401000000"), 1)
+        with self.assertRaises(protocol.FrameRefused) as ctx:
+            protocol.validate_write_frame(frame)
+        message = str(ctx.exception)
+        self.assertIn("SleepTimer", message)
+        self.assertIn("power", message)
+        self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_eq_frame_refused_with_clear_reason(self):
+        frame = protocol.pack_rcsp(0xFF, b"\x20\x0c\x01\x00", 1)
+        with self.assertRaises(protocol.FrameRefused) as ctx:
+            protocol.validate_write_frame(frame)
+        self.assertIn("EQ", str(ctx.exception))
+        self.assertFalse(protocol.is_allowed_frame(frame))
+
     def test_refused_opcodes(self):
-        for opcode in (0xC5, 0xE1, 0xE4, 0xE7, 0xE8, 0x06, 0x01, 0x0C, 0x29, 0x30, 0x55):
+        for opcode in (
+            0x03, 0xC5, 0xE1, 0xE4, 0xE7, 0xE8, 0x06, 0x01, 0x0C, 0x29, 0x30, 0x55,
+        ):
             frame = protocol.pack_rcsp(opcode, b"", 1)
             with self.subTest(opcode=hex(opcode)):
                 with self.assertRaises(protocol.FrameRefused):
@@ -162,10 +297,8 @@ class TestValidateWriteFrame(unittest.TestCase):
 
     def test_refused_payloads(self):
         cases = [
-            (0x03, b"\xff\xff\xff\xff"),
-            (0x03, b"\xff\xff\xff\xff\x00\x00"),
-            (0x03, b"\x00\x00\x00\x00\x00"),
             (0xC1, b"\xff\xff\xff"),
+            (0xC1, b"\xff\xff\xff\xff\x00"),
             (0xC0, b"\x02\x05\x03"),
             (0xC0, b"\x04\x02\x04\x01\x05"),
             (0xC0, b"\x04\x02\x03\x04\x05"),
@@ -182,15 +315,8 @@ class TestValidateWriteFrame(unittest.TestCase):
                     protocol.validate_write_frame(frame)
                 self.assertFalse(protocol.is_allowed_frame(frame))
 
-    def test_eq_frame_refused_with_plain_reason(self):
-        frame = protocol.pack_rcsp(0xFF, b"\x20\x0c\x01\x00", 1)
-        with self.assertRaises(protocol.FrameRefused) as ctx:
-            protocol.validate_write_frame(frame)
-        self.assertIn("EQ", str(ctx.exception))
-        self.assertFalse(protocol.is_allowed_frame(frame))
-
     def test_malformed_frames_refused(self):
-        valid = protocol.encode_battery_request(1)
+        valid = protocol.encode_adv_info_request(1)
         bad_length = bytearray(valid)
         bad_length[6] ^= 0x01
         bad_end = bytearray(valid)
@@ -204,7 +330,8 @@ class TestValidateWriteFrame(unittest.TestCase):
             bytes(bad_length),
             bytes(bad_end),
             bytes(bad_flags),
-            protocol.pack_rcsp(0x03, b"\xff\xff\xff\xff\x00", 0),
+            bytes.fromhex("FEDCBAC0C10000EF"),
+            protocol.pack_rcsp(0xC1, b"\xff\xff\xff\xff", 0),
         ]
         for frame in malformed:
             with self.subTest(frame=frame.hex()):
@@ -218,7 +345,7 @@ class TestValidateWriteFrame(unittest.TestCase):
         self.assertFalse(protocol.is_allowed_frame(None))
 
     def test_sequence_zero_message(self):
-        frame = protocol.pack_rcsp(0x03, b"\xff\xff\xff\xff\x00", 0)
+        frame = protocol.pack_rcsp(0xC1, b"\xff\xff\xff\xff", 0)
         with self.assertRaises(protocol.FrameRefused) as ctx:
             protocol.validate_write_frame(frame)
         self.assertIn("sequence 0", str(ctx.exception))

@@ -496,11 +496,25 @@ class Device:
         return packet
 
     def battery(self, timeout: float | None = None) -> int | None:
+        def matcher(data: bytes):
+            frame = protocol.parse_frame(data)
+            if frame is None or frame.is_command:
+                return None
+            if (
+                frame.opcode != protocol.OPCODE_GET_ADV_INFO
+                or frame.status != 0
+            ):
+                return None
+            info = protocol.parse_adv_info(data)
+            if info is None:
+                return None
+            return info.battery_level
+
         result = None
         if self.write_path:
             result = self._query(
-                protocol.encode_battery_request(self._next_sequence()),
-                protocol.parse_battery,
+                protocol.encode_adv_info_request(self._next_sequence()),
+                matcher,
                 timeout,
             )
         if result is None and self.battery_path:
@@ -527,18 +541,24 @@ class Device:
                 result = None
         return result
 
-    def hardware(self, timeout: float | None = None) -> protocol.HardwareInfo:
+    def hardware(self, timeout: float | None = None) -> protocol.AdvInfo:
         def matcher(data: bytes):
-            if len(data) > 4 and data[:3] == protocol.FRAME_START and data[4] == 0xC1:
-                return protocol.parse_hardware_info(data)
-            return None
+            frame = protocol.parse_frame(data)
+            if frame is None or frame.is_command:
+                return None
+            if (
+                frame.opcode != protocol.OPCODE_GET_ADV_INFO
+                or frame.status != 0
+            ):
+                return None
+            return protocol.parse_adv_info(data)
 
         result = self._query(
-            protocol.encode_hardware_request(self._next_sequence()),
+            protocol.encode_adv_info_request(self._next_sequence()),
             matcher,
             timeout,
         )
-        return result or protocol.HardwareInfo()
+        return result if result is not None else protocol.AdvInfo()
 
     def close(self) -> None:
         if self.bus is None and self.device_path is None:

@@ -16,7 +16,7 @@ class FakeDevice:
         self.address = address
         self.timeout = timeout
         self.battery_level = battery
-        self.hardware_info = hardware or protocol.HardwareInfo(gaming_mode=True)
+        self.hardware_info = hardware or protocol.AdvInfo(gaming_mode=True)
         self.calls = []
         self.opened = False
         self.closed = False
@@ -100,14 +100,25 @@ class TestCli(unittest.TestCase):
     def test_status(self):
         device = FakeDevice(
             battery=73,
-            hardware=protocol.HardwareInfo(
-                device_name="P10", firmware="1.2.3", gaming_mode=True
+            hardware=protocol.AdvInfo(
+                device_name="P10", language="en", gaming_mode=True
             ),
         )
         code, out, _err = run_main(["status"], device)
         self.assertEqual(code, 0)
         self.assertIn("ANC:", out)
-        self.assertIn("Battery:  73%", out)
+        self.assertIn("Battery:  73%\n", out)
+        self.assertIn("Gaming:   on", out)
+        self.assertTrue(device.closed)
+
+    def test_status_shows_charging(self):
+        device = FakeDevice(
+            battery=73,
+            hardware=protocol.AdvInfo(charging=True, gaming_mode=True),
+        )
+        code, out, _err = run_main(["status"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("Battery:  73% (charging)", out)
         self.assertIn("Gaming:   on", out)
         self.assertTrue(device.closed)
 

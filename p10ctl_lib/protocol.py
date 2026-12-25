@@ -1,7 +1,8 @@
 """Pure RCSP frame encoding/decoding for the Spigen SA-HP P10.
 
-Protocol details follow the reference implementation
-SurajPa05/Spigen-Audio-CTRL-Linux (MIT).
+Protocol details confirmed against Depth118/Spigen-Audio-CTRL (official app HCI
+log + decompiled RCSP library) and the SurajPa05/Spigen-Audio-CTRL-Linux reference
+(MIT).
 """
 
 from dataclasses import dataclass
@@ -9,10 +10,10 @@ from dataclasses import dataclass
 FRAME_START = b"\xfe\xdc\xba"
 FRAME_END = b"\xef"
 
-OPCODE_BATTERY = 0x03
-OPCODE_GAMING = 0xC0
-OPCODE_HARDWARE = 0xC1
-OPCODE_ANC = 0xFF
+OPCODE_SET_ADV_INFO = 0xC0
+OPCODE_GET_ADV_INFO = 0xC1
+OPCODE_SYSTEM_OPERATION = 0xC5
+OPCODE_CUSTOM = 0xFF
 
 ANC_PROFILES = {
     "deep": (1, 1, 2),
@@ -34,10 +35,28 @@ class FrameRefused(ValueError):
 
 
 @dataclass
-class HardwareInfo:
+class Frame:
+    flags: int
+    opcode: int
+    status: int | None = None
+    sequence: int | None = None
+    payload: bytes = b""
+
+    @property
+    def is_command(self) -> bool:
+        return bool(self.flags & 0x80)
+
+
+@dataclass
+class AdvInfo:
+    battery_level: int | None = None
+    charging: bool | None = None
     device_name: str | None = None
-    firmware: str | None = None
+    language: str | None = None
     gaming_mode: bool | None = None
+
+
+HardwareInfo = AdvInfo
 
 
 def pack_rcsp(opcode: int, payload: bytes, sequence: int = 1, has_response: bool = True) -> bytes:
@@ -45,6 +64,47 @@ def pack_rcsp(opcode: int, payload: bytes, sequence: int = 1, has_response: bool
     flag = 0xC0 if has_response else 0x80
     length = len(body).to_bytes(2, "big")
     return FRAME_START + bytes((flag, opcode)) + length + body + FRAME_END
+
+
+def parse_frame(data) -> Frame | None:
+    """Parse one complete RCSP frame; return None if malformed or truncated."""
+    if not isinstance(data, (bytes, bytearray)):
+        return None
+    data = bytes(data)
+    if len(data) < 8:
+        return None
+    if data[:3] != FRAME_START or data[-1:] != FRAME_END:
+        return None
+
+    flags = data[3]
+    opcode = data[4]
+    length = int.from_bytes(data[5:7], "big")
+    body = data[7:-1]
+    if length != len(body):
+        return None
+
+    if flags & 0x80:
+        # Command body: [sequence][payload...]
+        if len(body) < 1:
+            return None
+        return Frame(
+            flags=flags,
+            opcode=opcode,
+            status=None,
+            sequence=body[0],
+            payload=body[1:],
+        )
+
+    # Response body: [status][sequence][payload...]
+    if len(body) < 2:
+        return None
+    return Frame(
+        flags=flags,
+        opcode=opcode,
+        status=body[0],
+        sequence=body[1],
+        payload=body[2:],
+    )
 
 
 def apply_anc_quirk(b1: int, b2: int, b3: int) -> tuple[int, int, int]:
@@ -65,20 +125,20 @@ def anc_id_bytes(profile: str) -> tuple[int, int, int]:
 def encode_anc(profile: str, sequence: int = 1) -> bytes:
     b1, b2, b3 = anc_id_bytes(profile)
     payload = bytes((0x17, 0x03, b1, b2, b3))
-    return pack_rcsp(OPCODE_ANC, payload, sequence)
+    return pack_rcsp(OPCODE_CUSTOM, payload, sequence)
 
 
 def encode_gaming(enabled: bool, sequence: int = 1) -> bytes:
     payload = bytes((0x02, 0x05, 0x02 if enabled else 0x01))
-    return pack_rcsp(OPCODE_GAMING, payload, sequence)
+    return pack_rcsp(OPCODE_SET_ADV_INFO, payload, sequence)
 
 
-def encode_battery_request(sequence: int = 1) -> bytes:
-    return pack_rcsp(OPCODE_BATTERY, b"\xff\xff\xff\xff\x00", sequence)
-
-
-def encode_hardware_request(sequence: int = 1) -> bytes:
-    return pack_rcsp(OPCODE_HARDWARE, b"\xff\xff\xff\xff", sequence)
+def encode_adv_info_request(sequence: int = 1, mask: int = 0xFFFFFFFF) -> bytes:
+    return pack_rcsp(
+        OPCODE_GET_ADV_INFO,
+        mask.to_bytes(4, "big"),
+        sequence,
+    )
 
 
 def validate_write_frame(frame) -> None:
@@ -96,8 +156,10 @@ def validate_write_frame(frame) -> None:
     flags = frame[3]
     opcode = frame[4]
     length = int.from_bytes(frame[5:7], "big")
-    sequence = frame[7]
     body = frame[7:-1]
+    if len(body) < 1:
+        raise FrameRefused("frame body is too short (missing sequence)")
+    sequence = body[0]
     payload = body[1:]
 
     if length != len(body):
@@ -112,17 +174,12 @@ def validate_write_frame(frame) -> None:
     if sequence == 0:
         raise FrameRefused("sequence 0 is reserved")
 
-    if opcode == OPCODE_BATTERY:
-        if payload != b"\xff\xff\xff\xff\x00":
-            raise FrameRefused(
-                f"opcode 0x03 payload {payload.hex()} is not the allowed battery request"
-            )
-    elif opcode == OPCODE_HARDWARE:
+    if opcode == OPCODE_GET_ADV_INFO:
         if payload != b"\xff\xff\xff\xff":
             raise FrameRefused(
-                f"opcode 0xC1 payload {payload.hex()} is not the allowed hardware request"
+                f"opcode 0xC1 payload {payload.hex()} is not the allowed GetAdvInfo request"
             )
-    elif opcode == OPCODE_GAMING:
+    elif opcode == OPCODE_SET_ADV_INFO:
         allowed_gaming = (b"\x02\x05\x02", b"\x02\x05\x01")
         is_remap = (
             len(payload) == 5
@@ -136,7 +193,12 @@ def validate_write_frame(frame) -> None:
             raise FrameRefused(
                 f"opcode 0xC0 payload {payload.hex()} is not an allowed gaming or remap frame"
             )
-    elif opcode == OPCODE_ANC:
+    elif opcode == OPCODE_CUSTOM:
+        if payload[:1] == b"\x14":
+            raise FrameRefused(
+                "opcode 0xFF SleepTimer frames are forbidden (timer 0 powers the "
+                "headphones off)"
+            )
         if payload[:1] == b"\x20":
             raise FrameRefused("opcode 0xFF EQ frames are not exposed by this tool")
         allowed_anc = frozenset(ANC_PROFILES.values())
@@ -149,6 +211,11 @@ def validate_write_frame(frame) -> None:
             raise FrameRefused(
                 f"opcode 0xFF payload {payload.hex()} is not a documented ANC frame"
             )
+    elif opcode == OPCODE_SYSTEM_OPERATION:
+        raise FrameRefused(
+            "opcode 0xC5 SystemOperation frames are forbidden (includes "
+            "RestoreSettings 01 and ClearPairedRecords 02)"
+        )
     else:
         raise FrameRefused(f"opcode 0x{opcode:02x} is not on the allowlist")
 
@@ -162,46 +229,50 @@ def is_allowed_frame(frame) -> bool:
     return True
 
 
-def parse_battery(data: bytes) -> int | None:
-    if len(data) < 10:
+def parse_adv_info(data) -> AdvInfo | None:
+    """Parse a 0xC1 GetAdvInfo response frame into AdvInfo; None if not one."""
+    frame = parse_frame(data)
+    if (
+        frame is None
+        or frame.is_command
+        or frame.opcode != OPCODE_GET_ADV_INFO
+        or frame.status != 0
+    ):
         return None
-    if data[:3] != FRAME_START or data[4] != OPCODE_BATTERY:
-        return None
-    p = 8
-    while p < len(data):
-        tag_length = data[p]
-        if tag_length <= 0 or p + tag_length >= len(data):
-            break
-        tag = data[p + 1]
-        value_start = p + 2
-        if tag == 1 and tag_length >= 2:
-            level = data[value_start]
-            return level if 0 <= level <= 100 else None
-        p += tag_length + 1
-    return None
 
+    info = AdvInfo()
+    payload = frame.payload
+    pointer = 0
+    while pointer < len(payload):
+        tag_length = payload[pointer]
+        if tag_length < 1:
+            break
+        end = pointer + 1 + tag_length
+        if end > len(payload):
+            break
+        tag = payload[pointer + 1]
+        value = payload[pointer + 2:end]
+        pointer = end
 
-def parse_hardware_info(data: bytes) -> HardwareInfo:
-    info = HardwareInfo()
-    if len(data) < 14:
-        return info
-    pointer = 13
-    while pointer < len(data) - 2:
-        tag_length = data[pointer]
-        if tag_length <= 0 or pointer + 1 >= len(data):
-            break
-        tag = data[pointer + 1]
-        value_length = tag_length - 1
-        value_start = pointer + 2
-        if value_start + value_length > len(data):
-            break
-        value = data[value_start:value_start + value_length]
-        pointer += tag_length + 1
-        if tag == 1:
+        if tag == 0:
+            if value:
+                raw = value[0]
+                level = raw & 0x7F
+                if 0 <= level <= 100:
+                    info.battery_level = level
+                    info.charging = bool(raw & 0x80)
+        elif tag == 1:
             info.device_name = value.rstrip(b"\0").decode("utf-8", "replace")
         elif tag == 5:
             if value:
                 info.gaming_mode = value[0] == 2
         elif tag == 9:
-            info.firmware = value.rstrip(b"\0").decode("utf-8", "replace")
+            info.language = value.rstrip(b"\0").decode("utf-8", "replace")
     return info
+
+
+def parse_battery(data) -> int | None:
+    info = parse_adv_info(data)
+    if info is None:
+        return None
+    return info.battery_level

@@ -11,7 +11,7 @@ An unofficial Linux command-line controller for the Spigen SA-HP P10 headphones,
 `p10ctl` drives the Spigen SA-HP P10 headphones from a Linux terminal instead of a phone app:
 
 - **ANC profiles** — deep, adaptive, commuting, anti-wind, transparency, off
-- **Battery level** — read the current charge from the headphones
+- **Battery level** — read the current charge (and charging state) from the headphones
 - **Gaming mode** — turn low-latency gaming mode on or off
 - **Status** — one command to show the current state of all of the above
 
@@ -81,8 +81,9 @@ characteristic, the hex of each written frame (with its write type), and the hex
 notification received.
 
 ANC is write-only: the headphones do not report the active profile, so `status` shows it as
-unknown. Battery level and gaming mode are read from the device. Run as your normal user, not with
-`sudo`.
+unknown. Battery level, charging state and gaming mode come from the device's `0xC1` GetAdvInfo
+response; `status` adds `(charging)` when the battery reports it is charging. Run as your normal
+user, not with `sudo`.
 
 ## Safety
 
@@ -102,9 +103,13 @@ The tests do not need Bluetooth or the headphones.
 ## Credits
 
 The BLE protocol details were worked out from the reference implementation
-[SurajPa05/Spigen-Audio-CTRL-Linux](https://github.com/SurajPa05/Spigen-Audio-CTRL-Linux),
-which is MIT licensed. Thanks to its author for publishing the protocol notes. The RCSP frame
-format and BLE characteristic UUIDs follow that reference implementation.
+[SurajPa05/Spigen-Audio-CTRL-Linux](https://github.com/SurajPa05/Spigen-Audio-CTRL-Linux)
+and confirmed against
+[Depth118/Spigen-Audio-CTRL](https://github.com/Depth118/Spigen-Audio-CTRL) (official app HCI
+log + decompiled RCSP library), both MIT licensed. Thanks to their authors for publishing the
+protocol notes. The confirmed RCSP frame format and response layout follow
+Depth118/Spigen-Audio-CTRL; the older reference's `0x03` battery opcode does not exist on this
+hardware.
 
 ## License
 

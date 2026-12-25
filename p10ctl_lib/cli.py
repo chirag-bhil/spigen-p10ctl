@@ -95,6 +95,8 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
             info = device.hardware()
             anc_line = "unknown (the headphones do not report the active ANC profile)"
             battery_line = f"{level}%" if level is not None else "unknown"
+            if level is not None and info.charging is True:
+                battery_line += " (charging)"
             gaming_line = (
                 "unknown"
                 if info.gaming_mode is None

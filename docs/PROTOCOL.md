@@ -21,25 +21,44 @@ implementations listed at the bottom and from the public JieLi RCSP ecosystem.
     command : FE DC BA [flags] [opcode] [len_hi] [len_lo] [sequence] [payload…] EF
     response: FE DC BA [flags] [opcode] [len_hi] [len_lo] [status] [sequence] [payload…] EF
 
-- `flags`: bit7 = command (1) / response (0), bit6 = response expected (`0xC0` request, `0x80`
-  no-response command, `0x00` response). Other bits 0.
-- `len` = body length (big-endian): `sequence` + payload for commands; `status` + `sequence` +
-  payload for responses.
+- Total frame length is `8 + len`. `flags`: bit7 = command (1) / response (0), bit6 =
+  response expected (`0xC0` request, `0x80` no-response command, `0x00` response, `0x40`
+  response with bit6 set). Other bits 0.
+- `len` = body length (big-endian): command body = `[sequence][payload…]`; response body =
+  `[status][sequence][payload…]`. So in a response, `status` = byte 7, `sequence` = byte 8,
+  and `payload` starts at byte 9. `status` 0 = success.
 - `sequence`: one byte, increments per frame, `0` skipped. Responses echo the request sequence.
 - No checksum, no encryption at this layer. Notifications may be split or coalesced; reassemble
   on the magic `FE DC BA` and the length.
-- Response payload of 0x03/0xC1 is LTV: `[len][type][value…]` with `len` counting the type byte.
-  Battery level is LTV type 1 (opcode 0x03 reply); gaming mode is LTV type 5 of 0xC1 (value[0]==2
-  means on); name type 1, firmware type 9.
+- TLV in an ADV info payload: `[length][type][value…]`, where `length` counts the type byte
+  (so value length = `length - 1`). `len` in the frame is the body length, not the TLV length.
+
+### GetAdvInfo (0xC1) TLVs
+
+Request payload is a 32-bit big-endian mask: `FF FF FF FF` (0xFFFFFFFF) asks for all types.
+
+| Type | Name | Value |
+|---|---|---|
+| 0 | Battery | `value[0] & 0x7F` = percent (0..100); bit7 = charging flag |
+| 1 | Name | UTF-8 device name, trailing NULs stripped |
+| 2 | KeySettings | key/remap settings blob (not exposed by the CLI) |
+| 5 | WorkMode | `value[0] == 2` gaming on, `1` gaming off |
+| 8 | InEar | in-ear detection state (not exposed by the CLI) |
+| 9 | Language | language string, trailing NULs stripped |
+| 10 | SleepMode | sleep mode state (not exposed by the CLI) |
+| 12 | VolumeBalance | volume balance (not exposed by the CLI) |
 
 ## Opcodes used by this project
 
 | Opcode | Name | Direction | Payload used |
 |---|---|---|---|
-| `0x03` | GetTargetInfo / battery request | request / response | request `FF FF FF FF 00` |
-| `0xC1` | GetADVInfo (read) | request / response | `FF FF FF FF` |
-| `0xC0` | SetADVInfo (write) | request | TLV(s): gaming `02 05 02\|01`, key remap `04 02 [key] [action] [function]` |
-| `0xFF` | CustomCmd | request | ANC `17 03 [mode] [scene] [level]`; EQ `20 [len] [mode] [master] [freq,gain,Q]×10` (not exposed yet) |
+| `0xC0` | SetAdvInfo (write) | request | TLV(s): gaming `02 05 02\|01`, key remap `04 02 [key] [action] [function]` |
+| `0xC1` | GetAdvInfo (read) | request / response | request mask `FF FF FF FF` (0xFFFFFFFF = all types); response payload is the TLV list above |
+| `0xC5` | SystemOperation | request | **forbidden** — includes RestoreSettings `01` and ClearPairedRecords `02` |
+| `0xFF` | Custom | request | ANC `17 03 [mode] [scene] [level]`; SleepTimer `14 …` and EQ `20 …` **forbidden** |
+
+There is **no `0x03` opcode** in the confirmed protocol. `0x03` was an older reference
+assumption and is refused as unknown. Battery and work mode both come from `0xC1` GetAdvInfo.
 
 ANC mode triples (mode, scene, level), with the transparency quirk `(3,1,0)` sent as `(3,2,0)`:
 
@@ -72,31 +91,37 @@ Only the frames below. Anything else raises before a D-Bus call is made.
 
 | Opcode | Allowed payload | Purpose |
 |---|---|---|
-| `0x03` | exactly `FF FF FF FF 00` | battery/target info request (read-only) |
-| `0xC1` | exactly `FF FF FF FF` | hardware/work-mode info request (read-only) |
-| `0xC0` | exactly `02 05 02` or `02 05 01` | gaming mode on / off |
+| `0xC1` | exactly `FF FF FF FF` | GetAdvInfo read (all types: battery, name, key settings, work mode, language, …) |
+| `0xC0` | exactly `02 05 02` or `02 05 01` | SetAdvInfo gaming mode on / off |
 | `0xC0` | exactly `04 02 [key] [action] [function]` with key ∈ {3,5,7}, action ∈ {1,2,3,5}, function in 0..127 | button remapping (documented in the reference, not yet exposed by the CLI) |
 | `0xFF` | exactly `17 03 [m] [s] [l]` with `(m,s,l)` from the ANC table above | set ANC profile |
-| `0xFF` | EQ frame `20 …` only as documented by the reference (10 bands, gains -8..+8 dB) | not yet exposed by the CLI |
 
-To add an opcode or payload shape later: it needs a citation to a public reference capture, an
-exact payload rule, a refusal path for every other shape, and tests — before it can be sent.
+There is no `0x03` row: that opcode does not exist in the confirmed protocol and is refused as
+unknown. To add an opcode or payload shape later: it needs a citation to a public reference
+capture, an exact payload rule, a refusal path for every other shape, and tests — before it can
+be sent.
 
 ### 3. Never send
 - Firmware update / DFU / OTA: `0xE1`–`0xE8`, OTA blocks, `0x01` XM data channel, file transfer
-  (`0x0C`–`0x29`), `0x30` data transfer, format/delete, anything that writes flash.
-- Factory reset / restore defaults / clear pairing records: `0xC5` with `01` or `02`.
+  (`0x0C`–`0x29`), `0x30` data transfer, format/delete, anything that writes flash; any
+  unknown/OTA opcode is refused.
+- `0xC5` SystemOperation — all payloads, explicitly including RestoreSettings `01` (factory
+  reset / restore defaults) and ClearPairedRecords `02` (clear pairing records).
+- `0xFF` SleepTimer subtype `0x14` (`20`), including `14 04 …` — timer `0` powers the headphones
+  off; must stay forbidden.
+- `0xFF` EQ subtype `0x20` (`32`) — not exposed by this tool and refused.
 - Reboot / power off: `0xE7` (and `0x06` disconnect classic).
-- Any opcode not in the table in §2 — including reserved, unknown, or "probe" frames.
+- Any opcode not in the table in §2 — including reserved, unknown, or "probe" frames. There is
+  no `0x03` opcode and it is refused as unknown.
 - Any arbitrary or fuzzed payload, any payload longer than the documented shape, any packet
   built by hand outside `protocol.py`.
 - Writes to any characteristic other than the RCSP write characteristic.
 
 ### 4. Read-only by default
-- `status`/`battery` are read-only: opcode `0x03` request, `0xC1` request, Battery `2a19`
-  `ReadValue`, `Battery1.Percentage` property read.
-- Reads never write to a characteristic. No write is issued unless the user ran a command that
-  changes a setting (`anc`, `gaming`, and future set commands).
+- `status`/`battery` are read-only: `0xC1` GetAdvInfo request (`FF FF FF FF` for all types),
+  Battery `2a19` `ReadValue`, `Battery1.Percentage` property read.
+- Reads never change a setting: no settings-write frame is issued unless the user ran a command
+  that changes a setting (`anc`, `gaming`, and future set commands).
 
 ### 5. Rate limit and bounded behaviour
 - One write in flight at a time; at least 50 ms between writes; writes serialized.
@@ -123,8 +148,10 @@ exact payload rule, a refusal path for every other shape, and tests — before i
 
 ## References
 
-- SurajPa05/Spigen-Audio-CTRL-Linux (MIT) — frame layout, ANC/gaming/EQ/key frames, BlueZ flow.
-- Depth118/Spigen-audio-ctrl (MIT) — service A002 / 0001 / 0002, LE advert name, opcode table.
+- Depth118/Spigen-Audio-CTRL (MIT) — authoritative RCSP framing, opcode/TLV layout and response
+  status/sequence split; confirmed against the official app HCI log + decompiled RCSP library.
+- SurajPa05/Spigen-Audio-CTRL-Linux (MIT) — older protocol reference (ANC/gaming/EQ/key frames,
+  BlueZ flow); its 0x03 battery opcode assumption is superseded by the confirmed protocol above.
 - 0-Name-Alex/Spigen-Audio-CTRL-Windows (MIT) — bleak flow, UUID matching notes.
 - JieLi RCSP ecosystem: JieLi-Tech Android-JL_Bluetooth / Android-JL_OTA, OpenRCSP-SDK PROTOCOL.md
   (SPP/RFCOMM ch1 + RcspAuth on other models), libboat, QCY JieLi notes.
