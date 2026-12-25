@@ -18,6 +18,8 @@ OPCODE_CUSTOM = 0xFF
 
 AUTH_RESET_FRAME = bytes.fromhex("fedcbac00600020001ef")
 
+ANC_READ_PAYLOAD = bytes((0xFE, 0x01, 0x17))
+
 ANC_PROFILES = {
     "deep": (1, 1, 2),
     "adaptive": (1, 5, 0),
@@ -26,6 +28,12 @@ ANC_PROFILES = {
     "transparency": (3, 1, 4),
     "off": (2, 0, 0),
 }
+
+ANC_READ_NAMES = {
+    ids: name for name, ids in ANC_PROFILES.items()
+}
+ANC_READ_NAMES[(3, 2, 0)] = "transparency"
+ANC_READ_NAMES[(3, 1, 0)] = "transparency"
 
 ALLOWED_FLAGS = (0xC0, 0x80)
 REMAP_KEYS = frozenset((3, 5, 7))
@@ -131,6 +139,17 @@ def encode_anc(profile: str, sequence: int = 1) -> bytes:
     return pack_rcsp(OPCODE_CUSTOM, payload, sequence)
 
 
+def encode_anc_read(sequence: int = 1) -> bytes:
+    return pack_rcsp(OPCODE_CUSTOM, ANC_READ_PAYLOAD, sequence)
+
+
+def anc_profile_name(ids) -> str | None:
+    try:
+        return ANC_READ_NAMES.get(tuple(ids))
+    except TypeError:
+        return None
+
+
 def encode_gaming(enabled: bool, sequence: int = 1) -> bytes:
     payload = bytes((0x02, 0x05, 0x02 if enabled else 0x01))
     return pack_rcsp(OPCODE_SET_ADV_INFO, payload, sequence)
@@ -210,6 +229,8 @@ def validate_write_frame(frame) -> None:
             )
         if payload[:1] == b"\x20":
             raise FrameRefused("opcode 0xFF EQ frames are not exposed by this tool")
+        if payload == ANC_READ_PAYLOAD:
+            return
         allowed_anc = frozenset(ANC_PROFILES.values())
         if (
             len(payload) != 5
@@ -317,3 +338,30 @@ def parse_target_battery(data) -> int | None:
                 return level if 0 <= level <= 100 else None
             return None
     return None
+
+
+def parse_custom_reply(data) -> tuple[int, bytes] | None:
+    """Parse a Custom 0xFF reply payload as [type][len][data...]."""
+    frame = parse_frame(data)
+    if (
+        frame is None
+        or frame.is_command
+        or frame.opcode != OPCODE_CUSTOM
+        or frame.status != 0
+    ):
+        return None
+    payload = frame.payload
+    if len(payload) < 2 or len(payload) != payload[1] + 2:
+        return None
+    return (payload[0], payload[2:2 + payload[1]])
+
+
+def parse_anc_read(data) -> tuple[int, int, int] | None:
+    """Parse an ANC readback reply as (mode, scene, level); None if not one."""
+    reply = parse_custom_reply(data)
+    if reply is None or reply[0] != 0x17:
+        return None
+    value = reply[1]
+    if len(value) < 3:
+        return None
+    return (value[0], value[1], value[2])

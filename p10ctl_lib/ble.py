@@ -757,6 +757,16 @@ class Device:
         self._write(packet)
         return packet
 
+    def anc_read(self, timeout: float | None = None) -> tuple[int, int, int] | None:
+        def matcher(data: bytes):
+            return protocol.parse_anc_read(data)
+
+        reading = self._query(
+            protocol.encode_anc_read(self._next_sequence()), matcher, timeout
+        )
+        self._log(f"anc: read reply mode/scene/level={reading!r}")
+        return reading
+
     def gaming(self, enabled: bool) -> bytes:
         packet = protocol.encode_gaming(enabled, self._next_sequence())
         self._write(packet)

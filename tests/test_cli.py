@@ -17,6 +17,7 @@ class FakeDevice:
         self.timeout = timeout
         self.battery_level = battery
         self.hardware_info = hardware or protocol.AdvInfo(gaming_mode=True)
+        self.anc_reading = None
         self.calls = []
         self.opened = False
         self.closed = False
@@ -34,6 +35,10 @@ class FakeDevice:
 
     def anc(self, profile):
         self.calls.append(("anc", profile))
+
+    def anc_read(self, timeout=None):
+        self.calls.append(("anc_read",))
+        return self.anc_reading
 
     def gaming(self, enabled):
         self.calls.append(("gaming", enabled))
@@ -168,6 +173,61 @@ class TestCli(unittest.TestCase):
         self.assertIn("Battery:  73% (charging)", out)
         self.assertIn("Gaming:   on", out)
         self.assertTrue(device.closed)
+
+    def test_status_prints_anc_name(self):
+        device = FakeDevice()
+        device.anc_reading = (1, 1, 2)
+        code, out, _err = run_main(["status"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("ANC:      deep", out)
+        self.assertIn(("anc_read",), device.calls)
+
+    def test_status_prints_unknown_raw_anc(self):
+        device = FakeDevice()
+        device.anc_reading = (1, 2, 3)
+        code, out, _err = run_main(["status"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("ANC:      unknown (raw 01 02 03)", out)
+
+    def test_status_prints_unknown_no_anc_reply(self):
+        device = FakeDevice()
+        code, out, _err = run_main(["status"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("ANC:      unknown (no ANC read reply)", out)
+
+    def test_anc_reads_back_after_set(self):
+        device = FakeDevice()
+        device.anc_reading = (1, 1, 2)
+        code, out, _err = run_main(["anc", "deep"], device)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "ANC profile set to deep (device reports: deep)", out
+        )
+        self.assertIn(("anc", "deep"), device.calls)
+        self.assertIn(("anc_read",), device.calls)
+        self.assertLess(
+            device.calls.index(("anc", "deep")),
+            device.calls.index(("anc_read",)),
+        )
+
+    def test_gaming_on_reads_back_on(self):
+        device = FakeDevice(hardware=protocol.AdvInfo(gaming_mode=True))
+        code, out, _err = run_main(["gaming", "on"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("Gaming mode on (device reports: on)", out)
+        self.assertIn(("hardware",), device.calls)
+
+    def test_gaming_off_reads_back_off(self):
+        device = FakeDevice(hardware=protocol.AdvInfo(gaming_mode=False))
+        code, out, _err = run_main(["gaming", "off"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("Gaming mode off (device reports: off)", out)
+
+    def test_gaming_on_reads_back_unknown(self):
+        device = FakeDevice(hardware=protocol.AdvInfo(gaming_mode=None))
+        code, out, _err = run_main(["gaming", "on"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("device reports: unknown", out)
 
     def test_debug_flag(self):
         device = FakeDevice()

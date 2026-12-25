@@ -66,7 +66,7 @@ only TLV type 0 of the `0xC1` reply supplies the battery number.
 | `0xC0` | SetAdvInfo (write) | request | TLV(s): gaming `02 05 02\|01`, key remap `04 02 [key] [action] [function]` |
 | `0xC1` | GetAdvInfo (read) | request / response | request mask `FF FF FF FF` (0xFFFFFFFF = all types); response payload is the TLV list above |
 | `0xC5` | SystemOperation | request | **forbidden** — includes RestoreSettings `01` and ClearPairedRecords `02` |
-| `0xFF` | Custom | request | ANC `17 03 [mode] [scene] [level]`; SleepTimer `14 …` and EQ `20 …` **forbidden** |
+| `0xFF` | Custom | request | ANC set `17 03 [mode] [scene] [level]`; ANC read `FE 01 17`; SleepTimer `14 …` and EQ `20 …` **forbidden** |
 
 `0x03` GetTargetInfo is the app handshake: the OpenRCSP-SDK `PROTOCOL.md` (§8.1/§10.1) and both
 Python references send `0x03 FF FF FF FF 00` then `0xC1 FF FF FF FF` about 80 ms apart. The
@@ -84,6 +84,24 @@ ANC mode triples (mode, scene, level), with the transparency quirk `(3,1,0)` sen
 | antiwind | 01 04 00 |
 | transparency | 03 01 04 |
 | off | 02 00 00 |
+
+### ANC readback (Custom Read)
+
+Depth118's `EncodeCustomRead` uses the Custom `0xFF` command with a READ payload:
+`[FE 01 17]` (`CustomType.Read` = `0xFE`, length `1`, `CustomType.Anc` = `0x17`).
+
+- Request golden frame (sequence `0x3E`): `FEDCBAC0FF00043EFE0117EF`
+- Reply payload layout is `[type][len][data…]`, where `len(payload) == len + 2`.
+  `ReadCustomAsync` requires the reply type to match the requested type (`0x17` for ANC).
+- ANC data is `[mode, scene, level]`, parsed as `(data[0], data[1], data[2])`.
+- Reply golden frame (sequence `0x3E`): `FEDCBA00FF0007003E1703010102EF`
+  → type `0x17`, len `3`, data `01 01 02` (deep).
+- Both golden frames are from the Depth118 official app HCI log.
+- A readback of `03 02 00` maps to `transparency` (the device can report either the write
+  value `03 01 04` or the quirk/alias form).
+
+Gaming mode readback is `0xC1` GetAdvInfo TLV type 5 (`2` = on, `1` = off), read after
+`gaming on|off`.
 
 ### RcspAuth note
 
@@ -117,6 +135,7 @@ Only the frames below. Anything else raises before a D-Bus call is made.
 | `0xC0` | exactly `02 05 02` or `02 05 01` | SetAdvInfo gaming mode on / off |
 | `0xC0` | exactly `04 02 [key] [action] [function]` with key ∈ {3,5,7}, action ∈ {1,2,3,5}, function in 0..127 | button remapping (documented in the reference, not yet exposed by the CLI) |
 | `0xFF` | exactly `17 03 [m] [s] [l]` with `(m,s,l)` from the ANC table above | set ANC profile |
+| `0xFF` | exactly `FE 01 17` | read the active ANC profile (read-only) |
 
 The `0x03` and `0x06` rows are narrow exceptions: `0x03` accepts exactly that one payload, and
 `0x06` is accepted only as the exact auth reset frame above (every other `0x06` frame and every

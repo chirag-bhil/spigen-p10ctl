@@ -42,6 +42,99 @@ class TestAnc(unittest.TestCase):
         self.assertEqual(protocol.apply_anc_quirk(3, 1, 4), (3, 1, 4))
 
 
+class TestAncRead(unittest.TestCase):
+    GOLDEN_REQUEST = bytes.fromhex("FEDCBAC0FF00043EFE0117EF")
+    GOLDEN_REPLY = bytes.fromhex("FEDCBA00FF0007003E1703010102EF")
+
+    def test_golden_request(self):
+        self.assertEqual(protocol.encode_anc_read(0x3E), self.GOLDEN_REQUEST)
+        self.assertEqual(
+            protocol.encode_anc_read(1),
+            bytes.fromhex("FEDCBAC0FF000401FE0117EF"),
+        )
+
+    def test_golden_reply(self):
+        self.assertEqual(
+            protocol.parse_custom_reply(self.GOLDEN_REPLY),
+            (0x17, bytes.fromhex("010102")),
+        )
+        self.assertEqual(protocol.parse_anc_read(self.GOLDEN_REPLY), (1, 1, 2))
+        self.assertEqual(protocol.anc_profile_name((1, 1, 2)), "deep")
+
+    def test_profile_names(self):
+        cases = {
+            (1, 5, 0): "adaptive",
+            (1, 2, 0): "commuting",
+            (1, 4, 0): "antiwind",
+            (3, 1, 4): "transparency",
+            (3, 2, 0): "transparency",
+            (3, 1, 0): "transparency",
+            (2, 0, 0): "off",
+            (1, 1, 2): "deep",
+        }
+        for ids, name in cases.items():
+            with self.subTest(ids=ids):
+                self.assertEqual(protocol.anc_profile_name(ids), name)
+                self.assertEqual(protocol.anc_profile_name(list(ids)), name)
+        self.assertIsNone(protocol.anc_profile_name((9, 9, 9)))
+
+    def test_parse_anc_read_rejections(self):
+        cases = [
+            protocol.pack_rcsp(0xFF, bytes.fromhex("1703010102"), 1),
+            bytes.fromhex("FEDCBA00C00007003E1703010102EF"),
+            bytes.fromhex("FEDCBA00FF0007013E1703010102EF"),
+            bytes.fromhex("FEDCBA00FF0007003E2003010102EF"),
+            bytes.fromhex("FEDCBA00FF0007003E1704010102EF"),
+            bytes.fromhex("FEDCBA00FF0006003E17020101EF"),
+            b"",
+            b"not a frame",
+        ]
+        for data in cases:
+            with self.subTest(data=data.hex()):
+                self.assertIsNone(protocol.parse_anc_read(data))
+
+    def test_parse_custom_reply_rejections(self):
+        cases = [
+            protocol.pack_rcsp(0xFF, bytes.fromhex("1703010102"), 1),
+            bytes.fromhex("FEDCBA00C00007003E1703010102EF"),
+            bytes.fromhex("FEDCBA00FF0007013E1703010102EF"),
+            bytes.fromhex("FEDCBA00FF0007003E1704010102EF"),
+            b"",
+            b"not a frame",
+        ]
+        for data in cases:
+            with self.subTest(data=data.hex()):
+                self.assertIsNone(protocol.parse_custom_reply(data))
+
+    def test_wrong_type_and_short_data_are_valid_custom_replies(self):
+        wrong_type = bytes.fromhex("FEDCBA00FF0007003E2003010102EF")
+        self.assertEqual(
+            protocol.parse_custom_reply(wrong_type),
+            (0x20, bytes.fromhex("010102")),
+        )
+        short = bytes.fromhex("FEDCBA00FF0006003E17020101EF")
+        self.assertEqual(
+            protocol.parse_custom_reply(short),
+            (0x17, bytes.fromhex("0101")),
+        )
+
+    def test_anc_read_allowlisted(self):
+        frame = protocol.encode_anc_read(1)
+        protocol.validate_write_frame(frame)
+        self.assertTrue(protocol.is_allowed_frame(frame))
+        for payload in (
+            b"\xfe\x01",
+            b"\xfe\x01\x20",
+            b"\xfe\x01\x17\x00",
+            b"\xfe\x01\x18",
+        ):
+            refused = protocol.pack_rcsp(0xFF, payload, 1)
+            with self.subTest(payload=payload.hex()):
+                with self.assertRaises(protocol.FrameRefused):
+                    protocol.validate_write_frame(refused)
+                self.assertFalse(protocol.is_allowed_frame(refused))
+
+
 class TestGaming(unittest.TestCase):
     def test_gaming_on(self):
         self.assertEqual(
@@ -279,6 +372,7 @@ class TestValidateWriteFrame(unittest.TestCase):
             protocol.AUTH_RESET_FRAME,
             protocol.encode_gaming(True),
             protocol.encode_gaming(False),
+            protocol.encode_anc_read(),
         ]
         frames += [protocol.encode_anc(profile) for profile in protocol.ANC_PROFILES]
         for frame in frames:

@@ -67,6 +67,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _describe_anc(reading) -> str:
+    if reading is None:
+        return "unknown (no ANC read reply)"
+    name = protocol.anc_profile_name(reading)
+    if name is not None:
+        return name
+    raw = " ".join(f"{b:02x}" for b in reading)
+    return f"unknown (raw {raw})"
+
+
 def _default_device_factory(address, timeout):
     from .ble import Device
 
@@ -98,13 +108,25 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
 
         if args.command == "anc":
             device.anc(args.profile)
-            print(f"ANC profile set to {args.profile}")
+            reading = device.anc_read()
+            print(
+                f"ANC profile set to {args.profile} "
+                f"(device reports: {_describe_anc(reading)})"
+            )
             return 0
 
         if args.command == "gaming":
             enabled = args.state == "on"
             device.gaming(enabled)
-            print(f"Gaming mode {'on' if enabled else 'off'}")
+            info = device.hardware()
+            if info.gaming_mode is None:
+                reported = "unknown"
+            else:
+                reported = "on" if info.gaming_mode else "off"
+            print(
+                f"Gaming mode {'on' if enabled else 'off'} "
+                f"(device reports: {reported})"
+            )
             return 0
 
         if args.command == "battery":
@@ -121,7 +143,8 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
         if args.command == "status":
             level = device.battery()
             info = device.hardware()
-            anc_line = "unknown (the headphones do not report the active ANC profile)"
+            reading = device.anc_read()
+            anc_line = _describe_anc(reading)
             battery_line = f"{level}%" if level is not None else "unknown"
             if level is not None and info.charging is True:
                 battery_line += " (charging)"

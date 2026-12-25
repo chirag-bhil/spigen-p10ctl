@@ -69,7 +69,7 @@ From a checkout:
 ./p10ctl gaming on
 ./p10ctl gaming off
 
-# show battery and gaming mode
+# show ANC, battery and gaming mode
 ./p10ctl status
 
 # listen for notifications for 10 seconds without writing anything
@@ -89,14 +89,16 @@ characteristic, the hex of each written frame (with its write type), the result 
 2 s (`notify: CCCD <path> = 01 00 (enabled)` / `(DISABLED)`), StartNotify/AcquireNotify results
 (StartNotify success and AcquireNotify `InProgress` are both treated as subscribed), the notify
 characteristic MTU (`notify: MTU <path> = <value>`), and the hex of every notification received.
-`battery` sends `0x03` then `0xC1` 80 ms apart and accepts either reply.
+`battery` sends `0x03` then `0xC1` 80 ms apart and accepts either reply. ANC readback logs
+`anc: read reply mode/scene/level=...`.
 
 `p10ctl listen SECONDS` subscribes like the normal commands but sends no frames at all: it prints
 every GATT characteristic `Value` notification from any path plus `Connected` /
 `ServicesResolved` device property changes, then a final notification count.
 
-ANC is write-only: the headphones do not report the active profile, so `status` shows it as
-unknown. Battery level, charging state and gaming mode come from the device's `0xC1` GetAdvInfo
+ANC is read back through the Custom `0xFF` read command; `status` shows the active profile (or
+unknown if no reply), and `anc` / `gaming` print a "device reports: …" line after setting.
+Battery level, charging state and gaming mode come from the device's `0xC1` GetAdvInfo
 response; `status` adds `(charging)` when the battery reports it is charging. Run as your normal
 user, not with `sudo`.
 

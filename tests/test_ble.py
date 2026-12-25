@@ -1891,5 +1891,121 @@ class TestBleOpen(unittest.TestCase):
             dev.close()
 
 
+    def test_anc_read_writes_golden_request_and_parses_reply(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            dev._sequence = 0x3D
+            reply = bytes.fromhex("FEDCBA00FF0007003E1703010102EF")
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply},
+                    [],
+                    path=notify_path,
+                )
+
+            self.bus.on_write = on_write
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.anc_read()
+            self.assertEqual(result, (1, 1, 2))
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(
+                writes[0], bytes.fromhex("FEDCBAC0FF00043EFE0117EF")
+            )
+            self.assertTrue(ble.protocol.is_allowed_frame(writes[0]))
+            self.assertIn(
+                "anc: read reply mode/scene/level=(1, 1, 2)", err.getvalue()
+            )
+        finally:
+            dev.close()
+
+    def test_anc_read_ignores_other_custom_replies(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            writes = []
+            wrong_type = bytes.fromhex("FEDCBA00FF0007003E2003010102EF")
+            command = ble.protocol.pack_rcsp(
+                0xFF, bytes.fromhex("1703010102"), 1
+            )
+
+            def on_write(path, value, options):
+                writes.append(value)
+                reply = wrong_type if len(writes) == 1 else command
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply},
+                    [],
+                    path=notify_path,
+                )
+
+            self.bus.on_write = on_write
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = dev.anc_read()
+            self.assertIsNone(result)
+            self.assertEqual(len(writes), 2)
+        finally:
+            dev.close()
+
+    def test_anc_read_without_notify_or_write_returns_none(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev_debug = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev_debug.open()
+        try:
+            self.bus.calls.clear()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIsNone(dev_debug.anc_read())
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev_debug.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(
+                calls[0][3], ble.protocol.encode_anc_read(1)
+            )
+            self.assertEqual(
+                calls[1][3], ble.protocol.encode_anc_read(1)
+            )
+        finally:
+            dev_debug.close()
+
+        self.bus.calls.clear()
+        dev_quiet = ble.Device(debug=False)
+        dev_quiet.open()
+        try:
+            self.bus.calls.clear()
+            self.assertIsNone(dev_quiet.anc_read())
+            self.assertEqual(
+                self.bus.find(
+                    bluez.CHARACTERISTIC, dev_quiet.write_path, "WriteValue"
+                ),
+                [],
+            )
+        finally:
+            dev_quiet.close()
+
+
 if __name__ == "__main__":
     unittest.main()
