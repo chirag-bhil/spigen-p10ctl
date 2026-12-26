@@ -814,6 +814,13 @@ class TestEq(unittest.TestCase):
         "D00796008200C4092C0178008813C80082004C"
         "1D6AFFB400E02E2C017800803EC8006400EF"
     )
+    SYNTHETIC_V2_REPLY = bytes.fromhex(
+        "FEDCBA00FF004D00362249FFDAFD3C0090012800"
+        "02DC0018FC780002F4016400960002E8039CFF96"
+        "0002D007C800780002C4095E0150000288130000"
+        "7800024C1D2C01780002E02E0000780002803E00"
+        "00780002EF"
+    )
     LITERALS = {
         "Harman Audiophile Target": (
             "FEDCBAC0FF004208203F7E00003C0090012800"
@@ -880,6 +887,100 @@ class TestEq(unittest.TestCase):
                 self.assertEqual(expected, _independent_eq_frame(gains, 8))
                 protocol.validate_write_frame(expected)
 
+    def test_encode_eq_v2_golden_literals(self):
+        stock = protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"]
+        rock = protocol.VENDOR_EQ_PRESETS["Rock"]
+        cases = [
+            (
+                "stock",
+                stock,
+                -5.5,
+                1,
+                "FEDCBAC0FF004C012249FFDAFD3C0090012800"
+                "02DC0018FC780002F4016400960002E8039CFF"
+                "960002D007C800780002C4095E015000028813"
+                "00007800024C1D2C01780002E02E0000780002"
+                "803E0000780002EF",
+            ),
+            (
+                "flat",
+                (0,) * 10,
+                0.0,
+                1,
+                "FEDCBAC0FF004C012249FF00003C0000002800"
+                "02DC000000780002F4010000960002E8030000"
+                "960002D0070000780002C40900005000028813"
+                "00007800024C1D0000780002E02E0000780002"
+                "803E0000780002EF",
+            ),
+            (
+                "rock",
+                rock,
+                -6.5,
+                8,
+                "FEDCBAC0FF004C082249FF76FD3C0090012800"
+                "02DC00C800780002F4019CFF960002E80338FF"
+                "960002D0070000780002C40964005000028813"
+                "C8007800024C1D2C01780002E02E9001780002"
+                "803E9001780002EF",
+            ),
+        ]
+        for label, gains, master, sequence, literal in cases:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    protocol.encode_eq_v2(gains, master, sequence),
+                    bytes.fromhex(literal),
+                )
+
+    def test_encode_eq_v2_default_master(self):
+        stock = protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"]
+        self.assertEqual(
+            protocol.encode_eq_v2(stock, None, 1)[11:13].hex().upper(),
+            "DAFD",
+        )
+        self.assertEqual(
+            protocol.encode_eq_v2((0,) * 10, None, 1)[11:13].hex().upper(),
+            "0000",
+        )
+        for master in (True, 1.0, -12.5, float("nan")):
+            with self.subTest(master=master):
+                with self.assertRaises(ValueError):
+                    protocol.encode_eq_v2(stock, master, 1)
+
+    def test_encode_eq_v2_tonrail_three_band_vector(self):
+        frame = protocol.encode_eq_v2(
+            (4.0, -2.5, 8.0),
+            -5.5,
+            5,
+            frequencies=(60, 1000, 16000),
+            q_values=(0.4, 1.5, 1.2),
+        )
+        self.assertEqual(
+            frame.hex().upper(),
+            "FEDCBAC0FF001B052218FFDAFD3C009001280002"
+            "E80306FF960002803E2003780002EF",
+        )
+        payload = frame[8:-1]
+        self.assertEqual(payload[0:5], bytes.fromhex("2218FFDAFD"))
+        self.assertEqual(
+            list(payload[5:12]), [60, 0, 0x90, 0x01, 40, 0, 2]
+        )
+
+    def test_encode_eq_v1_golden(self):
+        self.assertEqual(
+            protocol.encode_eq_v1((0,) * 10, 0.0, 1).hex().upper(),
+            "FEDCBAC0FF004201203FFF00003C0000002800DC"
+            "0000007800F40100009600E80300009600D00700"
+            "007800C409000050008813000078004C1D000078"
+            "00E02E00007800803E00007800EF",
+        )
+
+    def test_encode_eq_read_v2_golden(self):
+        self.assertEqual(
+            protocol.encode_eq_read_v2(0x36).hex().upper(),
+            "FEDCBAC0FF000436FE0122EF",
+        )
+
     def test_encode_eq_remaining_vendor_presets_independent_pack(self):
         remaining = (
             "Bass Boost",
@@ -888,6 +989,7 @@ class TestEq(unittest.TestCase):
             "Classical",
             "Vocal Enhance",
             "Gaming Footstep & Spatial",
+            "Spigen Default (stock)",
         )
         for name in remaining:
             with self.subTest(preset=name):
@@ -898,21 +1000,90 @@ class TestEq(unittest.TestCase):
                 protocol.validate_write_frame(frame)
 
     def test_encode_eq_clamps_gains(self):
-        frame = protocol.encode_eq((9, -9, 0, 0, 0, 0, 0, 0, 0, 0), 8)
+        gains = [9, -11, -9, 0, 0, 0, 0, 0, 0, 0]
+        frame = protocol.encode_eq(gains, 8)
         payload = frame[8:-1]
         self.assertEqual(len(payload), 65)
         self.assertEqual(
             struct.unpack_from("<h", payload, 5 + 2)[0], 800
         )
         self.assertEqual(
-            struct.unpack_from("<h", payload, 5 + 6 + 2)[0], -800
+            struct.unpack_from("<h", payload, 5 + 6 + 2)[0], -1000
+        )
+        self.assertEqual(
+            struct.unpack_from("<h", payload, 5 + 12 + 2)[0], -900
         )
         protocol.validate_write_frame(frame)
         self.assertEqual(
-            protocol.normalize_eq_gains(
-                [9, -9, 0, 0, 0, 0, 0, 0, 0, 0]
-            ),
-            (8.0, -8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            protocol.normalize_eq_gains(gains),
+            (8.0, -10.0, -9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+        )
+
+    def test_encode_eq_v2_clamps_gains(self):
+        gains = [9, -11, -9, 0, 0, 0, 0, 0, 0, 0]
+        frame = protocol.encode_eq_v2(gains, 0.0, 1)
+        payload = frame[8:-1]
+        self.assertEqual(len(payload), 75)
+        self.assertEqual(
+            struct.unpack_from("<h", payload, 5 + 2)[0], 800
+        )
+        self.assertEqual(
+            struct.unpack_from("<h", payload, 5 + 7 + 2)[0], -1000
+        )
+        self.assertEqual(
+            struct.unpack_from("<h", payload, 5 + 14 + 2)[0], -900
+        )
+        protocol.validate_write_frame(frame)
+
+    def test_normalize_band_gains(self):
+        self.assertEqual(
+            protocol._normalize_band_gains((1, -11, 9)),
+            (1.0, -10.0, 8.0),
+        )
+        self.assertEqual(protocol._normalize_band_gains((2.345,)), (2.35,))
+        for value in ([True], ["x"], [float("nan")], [float("inf")], None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    protocol._normalize_band_gains(value)
+
+    def test_normalize_eq_master(self):
+        self.assertEqual(protocol.normalize_eq_master(0), 0.0)
+        self.assertEqual(protocol.normalize_eq_master(-3.456), -3.46)
+        for value in (True, "x", None, float("nan"), float("inf")):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    protocol.normalize_eq_master(value)
+        for value in (0.5, -12.01):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    protocol.normalize_eq_master(value)
+                message = str(ctx.exception)
+                self.assertIn("-12", message)
+                self.assertIn("0", message)
+
+    def test_eq_headroom_master_goldens(self):
+        cases = [
+            ("Spigen Default (stock)", -5.5),
+            ("Default Flat", 0.0),
+            ("Rock", -6.5),
+            ("Bass Boost", -6.5),
+            ("Vocal Enhance", -8.5),
+            ("Classical", -5.0),
+            ("Gaming Footstep & Spatial", -8.0),
+            ("Harman Audiophile Target", -6.5),
+            ("community-perfect", -11.0),
+            ("community-krishiii", -9.0),
+            ("community-highs", -6.0),
+            ("community-alt", -5.5),
+        ]
+        for name, expected in cases:
+            with self.subTest(preset=name):
+                self.assertEqual(
+                    protocol.eq_headroom_master(protocol.EQ_PRESETS[name]),
+                    expected,
+                )
+        self.assertEqual(
+            protocol.eq_headroom_master((8.0,) * 10), -12.0
         )
 
     def test_normalize_eq_gains_rejects_bad_input(self):
@@ -934,6 +1105,73 @@ class TestEq(unittest.TestCase):
             protocol.encode_eq_read(0x36).hex().upper(),
             "FEDCBAC0FF000436FE0120EF",
         )
+
+    def test_parse_eq_read_v2_golden(self):
+        profile = protocol.parse_eq_read_v2(self.SYNTHETIC_V2_REPLY)
+        self.assertIsNotNone(profile)
+        self.assertEqual(
+            profile.gains,
+            (4.0, -10.0, 1.0, -1.0, 2.0, 3.5, 0.0, 3.0, 0.0, 0.0),
+        )
+        self.assertEqual(profile.frequencies, protocol.EQ_FREQUENCIES)
+        self.assertEqual(profile.q_values, protocol.EQ_Q_VALUES)
+        self.assertEqual(profile.mode, 0xFF)
+        self.assertEqual(profile.master_gain, -5.5)
+        self.assertEqual(profile.types, (2,) * 10)
+
+    def test_parse_eq_read_v2_rejections(self):
+        def reply_bytes(value, type_=0x22, sequence=0x36, status=0):
+            return _response_frame(
+                0xFF,
+                bytes((type_, len(value))) + value,
+                sequence=sequence,
+                status=status,
+            )
+
+        value = self.SYNTHETIC_V2_REPLY[9:-1][2:]
+        cases = [
+            reply_bytes(value, type_=0x20),
+            reply_bytes(bytes.fromhex("FF0000")),
+            reply_bytes(b"\xff" + b"\x00" * 6),
+            reply_bytes(
+                b"\xff"
+                + struct.pack("<h", 0)
+                + struct.pack("<HhhB", 0, 0, 40, 2)
+            ),
+            None,
+        ]
+        for data in cases:
+            with self.subTest(data=data.hex() if data else data):
+                self.assertIsNone(protocol.parse_eq_read_v2(data))
+
+        mixed = (
+            b"\xff"
+            + struct.pack("<h", -100)
+            + struct.pack("<HhhB", 0, 500, 40, 2)
+            + struct.pack("<HhhB", 220, 100, 120, 2)
+        )
+        profile = protocol.parse_eq_read_v2(reply_bytes(mixed))
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile.gains, (1.0,))
+        self.assertEqual(profile.frequencies, (220,))
+        self.assertEqual(profile.q_values, (1.2,))
+        self.assertEqual(profile.types, (2,))
+        self.assertEqual(profile.master_gain, -1.0)
+
+    def test_parse_eq_reply_dispatch(self):
+        self.assertEqual(
+            protocol.parse_eq_reply(self.SYNTHETIC_V2_REPLY),
+            protocol.parse_eq_read_v2(self.SYNTHETIC_V2_REPLY),
+        )
+        v1 = protocol.parse_eq_reply(self.GOLDEN_REPLY)
+        self.assertIsNotNone(v1)
+        self.assertEqual(v1.mode, 126)
+        self.assertEqual(v1.master_gain, -3.5)
+        self.assertEqual(
+            v1.gains,
+            (3.5, -2.5, -1.5, 0.0, 1.5, 3.0, 2.0, -1.5, 3.0, 2.0),
+        )
+        self.assertIsNone(protocol.parse_eq_reply(None))
 
     def test_parse_eq_read_golden(self):
         profile = protocol.parse_eq_read(self.GOLDEN_REPLY)
@@ -987,9 +1225,9 @@ class TestEq(unittest.TestCase):
                 self.assertIsNone(protocol.parse_eq_read(data))
 
     def test_preset_tables(self):
-        self.assertEqual(len(protocol.VENDOR_EQ_PRESETS), 8)
+        self.assertEqual(len(protocol.VENDOR_EQ_PRESETS), 9)
         self.assertEqual(len(protocol.COMMUNITY_EQ_PRESETS), 7)
-        self.assertEqual(len(protocol.EQ_PRESETS), 15)
+        self.assertEqual(len(protocol.EQ_PRESETS), 16)
         for name, gains in protocol.EQ_PRESETS.items():
             with self.subTest(preset=name):
                 self.assertEqual(len(gains), protocol.EQ_BAND_COUNT)
@@ -999,9 +1237,12 @@ class TestEq(unittest.TestCase):
                         for gain in gains
                     )
                 )
-                frame = protocol.encode_eq(gains, 8)
-                self.assertEqual(len(frame), 74)
+                frame = protocol.encode_eq_v2(gains)
+                self.assertEqual(len(frame), 84)
                 protocol.validate_write_frame(frame)
+                legacy = protocol.encode_eq(gains, 8)
+                self.assertEqual(len(legacy), 74)
+                protocol.validate_write_frame(legacy)
 
     def test_resolve_eq_preset(self):
         cases = {
@@ -1011,6 +1252,22 @@ class TestEq(unittest.TestCase):
             "Default Flat": ("Default Flat", protocol.VENDOR_EQ_PRESETS["Default Flat"]),
             "bass-boost": ("Bass Boost", protocol.VENDOR_EQ_PRESETS["Bass Boost"]),
             "bass boost": ("Bass Boost", protocol.VENDOR_EQ_PRESETS["Bass Boost"]),
+            "gaming-footstep-spatial": (
+                "Gaming Footstep & Spatial",
+                protocol.VENDOR_EQ_PRESETS["Gaming Footstep & Spatial"],
+            ),
+            "Gaming Footstep & Spatial": (
+                "Gaming Footstep & Spatial",
+                protocol.VENDOR_EQ_PRESETS["Gaming Footstep & Spatial"],
+            ),
+            "spigen-default-stock": (
+                "Spigen Default (stock)",
+                protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"],
+            ),
+            "Spigen Default (stock)": (
+                "Spigen Default (stock)",
+                protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"],
+            ),
             "community-krishiii": (
                 "community-krishiii",
                 protocol.COMMUNITY_EQ_PRESETS["community-krishiii"],
@@ -1031,53 +1288,118 @@ class TestEq(unittest.TestCase):
         self.assertIn("Rock", message)
 
     def test_eq_read_allowlisted(self):
-        frame = protocol.pack_rcsp(0xFF, b"\xfe\x01\x20", 1)
-        protocol.validate_write_frame(frame)
-        self.assertTrue(protocol.is_allowed_frame(frame))
+        for payload in (
+            protocol.EQ_READ_V2,
+            protocol.EQ_READ_V1,
+        ):
+            with self.subTest(payload=payload.hex()):
+                frame = protocol.pack_rcsp(0xFF, payload, 1)
+                protocol.validate_write_frame(frame)
+                self.assertTrue(protocol.is_allowed_frame(frame))
+        for payload in (
+            bytes.fromhex("FE0121"),
+            bytes.fromhex("FE012200"),
+            bytes.fromhex("FE0222"),
+        ):
+            with self.subTest(refused=payload.hex()):
+                frame = protocol.pack_rcsp(0xFF, payload, 1)
+                with self.assertRaises(protocol.FrameRefused):
+                    protocol.validate_write_frame(frame)
+                self.assertFalse(protocol.is_allowed_frame(frame))
 
     def test_eq_write_golden_allowed(self):
-        frame = protocol.encode_eq(
-            protocol.EQ_PRESETS["Harman Audiophile Target"], 8
-        )
-        protocol.validate_write_frame(frame)
-        self.assertTrue(protocol.is_allowed_frame(frame))
+        stock = protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"]
+        rock = protocol.VENDOR_EQ_PRESETS["Rock"]
+        frames = [
+            protocol.encode_eq_v2(stock, -5.5, 1),
+            protocol.encode_eq_v2(rock, -6.5, 8),
+            protocol.encode_eq_v1(stock, -5.5, 1),
+            protocol.encode_eq(rock, 8),
+        ]
+        for frame in frames:
+            with self.subTest(frame=frame.hex()):
+                protocol.validate_write_frame(frame)
+                self.assertTrue(protocol.is_allowed_frame(frame))
 
     def test_eq_payload_refusals(self):
-        base = protocol.encode_eq(
-            protocol.EQ_PRESETS["Harman Audiophile Target"], 8
-        )[8:-1]
-        self.assertEqual(len(base), 65)
+        stock = protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"]
+        base_v2 = protocol.encode_eq_v2(stock, -5.5, 1)[8:-1]
+        base_v1_ff = protocol.encode_eq_v1(stock, -5.5, 1)[8:-1]
+        base_v1_7e = protocol.encode_eq(stock, 1)[8:-1]
+        self.assertEqual(len(base_v2), 75)
+        self.assertEqual(len(base_v1_ff), 65)
+        self.assertEqual(len(base_v1_7e), 65)
 
-        def mutated(change):
+        def mutated(base, change):
             payload = bytearray(base)
             change(payload)
             return bytes(payload)
 
         cases = [
-            ("len 64", base[:-1]),
-            ("len 66", base + b"\x00"),
-            ("extra trailing byte", base + b"\x00"),
-            ("subtype 0x0c short", b"\x20\x0c\x01\x00"),
-            ("subtype 0x0c", mutated(lambda p: p.__setitem__(1, 0x0C))),
-            ("mode 125", mutated(lambda p: p.__setitem__(2, 125))),
-            ("mode 127", mutated(lambda p: p.__setitem__(2, 127))),
-            ("master gain", mutated(lambda p: p.__setitem__(slice(3, 5), b"\x00\x01"))),
+            ("v2 len 74", base_v2[:-1]),
+            ("v2 len 76", base_v2 + b"\x00"),
+            ("v2 len byte", mutated(base_v2, lambda p: p.__setitem__(1, 0x48))),
+            ("v2 mode 0x7e", mutated(base_v2, lambda p: p.__setitem__(2, 0x7E))),
             (
-                "frequency changed",
-                mutated(lambda p: p.__setitem__(slice(5, 7), (61).to_bytes(2, "little"))),
+                "v2 master +1.0",
+                mutated(base_v2, lambda p: p.__setitem__(slice(3, 5), struct.pack("<h", 100))),
             ),
             (
-                "gain +801",
-                mutated(lambda p: p.__setitem__(slice(7, 9), struct.pack("<h", 801))),
+                "v2 master -12.01",
+                mutated(base_v2, lambda p: p.__setitem__(slice(3, 5), struct.pack("<h", -1201))),
             ),
             (
-                "gain -801",
-                mutated(lambda p: p.__setitem__(slice(7, 9), struct.pack("<h", -801))),
+                "v2 gain +801",
+                mutated(base_v2, lambda p: p.__setitem__(slice(7, 9), struct.pack("<h", 801))),
             ),
             (
-                "Q changed",
-                mutated(lambda p: p.__setitem__(slice(9, 11), struct.pack("<h", 41))),
+                "v2 gain -1001",
+                mutated(base_v2, lambda p: p.__setitem__(slice(7, 9), struct.pack("<h", -1001))),
             ),
+            (
+                "v2 Q off by one",
+                mutated(base_v2, lambda p: p.__setitem__(slice(9, 11), struct.pack("<h", 41))),
+            ),
+            ("v2 type 0x01", mutated(base_v2, lambda p: p.__setitem__(11, 0x01))),
+            (
+                "v2 freq changed",
+                mutated(base_v2, lambda p: p.__setitem__(slice(5, 7), struct.pack("<H", 61))),
+            ),
+            (
+                "v1-0xFF master +0.5",
+                mutated(base_v1_ff, lambda p: p.__setitem__(slice(3, 5), struct.pack("<h", 50))),
+            ),
+            (
+                "v1-0xFF master -12.01",
+                mutated(base_v1_ff, lambda p: p.__setitem__(slice(3, 5), struct.pack("<h", -1201))),
+            ),
+            (
+                "v1-0x7E master -100",
+                mutated(base_v1_7e, lambda p: p.__setitem__(slice(3, 5), struct.pack("<h", -100))),
+            ),
+            ("v1 len 64", base_v1_7e[:-1]),
+            ("v1 len 66", base_v1_7e + b"\x00"),
+            ("v1 subtype 0x0c short", b"\x20\x0c\x01\x00"),
+            ("v1 subtype 0x0c", mutated(base_v1_7e, lambda p: p.__setitem__(1, 0x0C))),
+            ("v1 mode 125", mutated(base_v1_7e, lambda p: p.__setitem__(2, 125))),
+            ("v1 mode 127", mutated(base_v1_7e, lambda p: p.__setitem__(2, 127))),
+            (
+                "v1 freq changed",
+                mutated(base_v1_7e, lambda p: p.__setitem__(slice(5, 7), struct.pack("<H", 61))),
+            ),
+            (
+                "v1 gain +801",
+                mutated(base_v1_7e, lambda p: p.__setitem__(slice(7, 9), struct.pack("<h", 801))),
+            ),
+            (
+                "v1 gain -1001",
+                mutated(base_v1_7e, lambda p: p.__setitem__(slice(7, 9), struct.pack("<h", -1001))),
+            ),
+            (
+                "v1 Q changed",
+                mutated(base_v1_7e, lambda p: p.__setitem__(slice(9, 11), struct.pack("<h", 41))),
+            ),
+            ("attr 0x23", bytes((0x23, 0x49, 0xFF)) + b"\x00" * 72),
         ]
         for label, payload in cases:
             with self.subTest(case=label):
@@ -1086,11 +1408,6 @@ class TestEq(unittest.TestCase):
                     protocol.validate_write_frame(frame)
                 self.assertIn("EQ", str(ctx.exception))
                 self.assertFalse(protocol.is_allowed_frame(frame))
-
-        gain_801 = mutated(
-            lambda p: p.__setitem__(slice(7, 9), b"\x21\x03")
-        )
-        self.assertEqual(gain_801[7:9], b"\x21\x03")
 
 
 if __name__ == "__main__":

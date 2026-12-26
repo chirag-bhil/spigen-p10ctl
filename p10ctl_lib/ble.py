@@ -49,6 +49,7 @@ CCCD_POLL_INTERVAL = 0.05
 NOTIFY_SETTLE = 0.2
 FOLLOW_UP_DELAY = 0.08
 AUTH_PROBE_SECONDS = 2.0
+EQ_REPLY_TIMEOUT = 3.0
 
 
 class BleError(RuntimeError):
@@ -779,26 +780,96 @@ class Device:
         self._log(f"anc: read reply mode/scene/level={reading!r}")
         return reading
 
-    def eq_read(self, timeout: float | None = None) -> protocol.EqProfile | None:
-        def matcher(data: bytes):
-            return protocol.parse_eq_read(data)
-
-        profile = self._query(
-            protocol.encode_eq_read(self._next_sequence()), matcher, timeout
+    def eq_apply(self, gains, master=None, timeout=None) -> protocol.EqApplyResult:
+        normalized = protocol.normalize_eq_gains(gains)
+        master_db = (
+            protocol.eq_headroom_master(normalized)
+            if master is None
+            else protocol.normalize_eq_master(master)
         )
-        if profile is None:
-            self._log("eq: read probe FE 01 20 got no reply (not supported)")
-        else:
-            self._log(
-                f"eq: read reply mode={profile.mode} "
-                f"master={profile.master_gain} gains={profile.gains}"
-            )
-        return profile
+        wait = timeout if timeout is not None else EQ_REPLY_TIMEOUT
+        tried = []
+        for version in ("v2", "v1"):
+            sequence = self._next_sequence()
+            if version == "v2":
+                packet = protocol.encode_eq_v2(normalized, master_db, sequence)
+            else:
+                packet = protocol.encode_eq_v1(normalized, master_db, sequence)
 
-    def eq_set(self, gains) -> bytes:
-        packet = protocol.encode_eq(gains, self._next_sequence())
-        self._write(packet)
-        return packet
+            def matcher(data: bytes, sequence=sequence):
+                frame = protocol.parse_frame(data)
+                if (
+                    frame is None
+                    or frame.is_command
+                    or frame.opcode != protocol.OPCODE_CUSTOM
+                    or frame.sequence != sequence
+                ):
+                    return None
+                return (frame.status, frame.payload)
+
+            reply = self._query(packet, matcher, wait, attempts=1)
+            tried.append(version)
+            if reply is not None:
+                status, payload = reply
+                self._log(
+                    f"eq: apply {version} seq={sequence} status={status} "
+                    f"master={master_db} reply={payload.hex()}"
+                )
+                return protocol.EqApplyResult(
+                    ok=status == 0,
+                    version=version,
+                    status=status,
+                    master=master_db,
+                    payload=payload,
+                    tried=tuple(tried),
+                )
+            self._log(f"eq: apply {version} seq={sequence} no reply")
+        self._log("eq: apply: no reply to v2 (0x22) or v1 (0x20) write")
+        return protocol.EqApplyResult(
+            ok=False,
+            version="none",
+            status=None,
+            master=master_db,
+            payload=None,
+            tried=tuple(tried),
+        )
+
+    def eq_read(self, timeout: float | None = None) -> protocol.EqReadResult | None:
+        for version, attr, encoder in (
+            ("v2", 0x22, protocol.encode_eq_read_v2),
+            ("v1", 0x20, protocol.encode_eq_read),
+        ):
+            sequence = self._next_sequence()
+
+            def matcher(data: bytes, attr=attr, version=version):
+                reply = protocol.parse_custom_reply(data)
+                if reply is None or reply[0] != attr:
+                    return None
+                frame = protocol.parse_frame(data)
+                profile = protocol.parse_eq_reply(data)
+                return protocol.EqReadResult(
+                    version=version,
+                    profile=profile,
+                    raw=frame.payload if frame else b"",
+                )
+
+            result = self._query(encoder(sequence), matcher, timeout, attempts=1)
+            if result is not None:
+                if result.profile is not None:
+                    self._log(
+                        f"eq: read {version} reply mode={result.profile.mode} "
+                        f"master={result.profile.master_gain} "
+                        f"gains={result.profile.gains}"
+                    )
+                else:
+                    self._log(
+                        f"eq: read {version} unparsable "
+                        f"reply={result.raw.hex()}"
+                    )
+                return result
+            self._log(f"eq: read {version} probe no reply")
+        self._log("eq: read probe FE 01 22 and FE 01 20 got no reply")
+        return None
 
     def gaming(self, enabled: bool) -> bytes:
         packet = protocol.encode_gaming(enabled, self._next_sequence())

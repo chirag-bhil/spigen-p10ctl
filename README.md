@@ -71,10 +71,11 @@ From a checkout:
 ./p10ctl gaming on
 ./p10ctl gaming off
 
-# read or set the 10-band hardware equalizer
+# read or set the 10-band hardware equalizer (gain range -10..+8 dB)
 ./p10ctl eq get
 ./p10ctl eq set 3 -2 1 2 4 4 3 2 3 2
 ./p10ctl eq preset "Default Flat"
+./p10ctl eq preset "Spigen Default (stock)"
 ./p10ctl eq preset rock
 ./p10ctl eq list
 
@@ -113,9 +114,14 @@ response; `status` adds `(charging)` when the battery reports it is charging. Ru
 user, not with `sudo`.
 
 The EQ gains are given in band order (60, 220, 500, 1000, 2000, 2500, 5000, 7500, 12000,
-16000 Hz) and clamped to ±8 dB. `eq list` shows the 8 vendor-app presets and 7 r/headphonesindia
-community presets. The EQ is stored on the chip, so `./p10ctl eq preset "Default Flat"` is the
-way back to flat; `eq get` prints "not supported" if the headset does not answer the read probe.
+16000 Hz) and clamped to -10..+8 dB. `eq list` shows the 9 vendor-app presets (including
+"Spigen Default (stock)") and 7 r/headphonesindia community presets. The default write is the
+v2 (attr `0x22`) frame with an automatic v1 (`0x20`) fallback if the v2 write gets no reply;
+confirmation comes from the device reply, and a read-back is printed after setting. Close the
+official Spigen Audio app before using `p10ctl` — only one app can hold the BLE control link at
+a time. The EQ is stored on the chip, so `./p10ctl eq preset "Default Flat"` is the way back to
+flat; `eq get` prints raw hex for an unparsable reply and "no reply" if neither read probe
+(`FE 01 22`, then `FE 01 20`) is answered.
 
 ## Safety
 
@@ -141,8 +147,10 @@ and confirmed against
 [Depth118/Spigen-Audio-CTRL](https://github.com/Depth118/Spigen-Audio-CTRL) (official app HCI
 log + decompiled RCSP library), both MIT licensed. Thanks to their authors for publishing the
 protocol notes. The confirmed RCSP frame format and response layout follow
-Depth118/Spigen-Audio-CTRL, as do the EQ wire format and read format (from its official app HCI
-capture); the `0x03` GetTargetInfo handshake and RcspAuth reset frame are documented by
+Depth118/Spigen-Audio-CTRL, as do the v1 EQ layout and read capture; the working EQ v2 frame
+(attr `0x22`), headroom master calculation and stock "Signature" preset come from
+[iamnaveenoff/tonrail](https://github.com/iamnaveenoff/tonrail) (v1.1.0, Flutter). The `0x03`
+GetTargetInfo handshake, "Parametric EQ v2" layout and RcspAuth reset frame are documented by
 [JonyBepary/OpenRCSP-SDK](https://github.com/JonyBepary/OpenRCSP-SDK). EQ presets come from the
 vendor app preset table and the r/headphonesindia community (u/itz_Krishiii,
 u/Accomplished_Tour_66, u/Naadan_Kaizoku, u/Royal_Bike_3458, u/Reixx_22 and u/Tight-Refuse).

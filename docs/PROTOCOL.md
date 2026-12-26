@@ -66,7 +66,7 @@ only TLV type 0 of the `0xC1` reply supplies the battery number.
 | `0xC0` | SetAdvInfo (write) | request | TLV(s): gaming `02 05 02\|01`, key remap `04 02 [key] [action] [function]` |
 | `0xC1` | GetAdvInfo (read) | request / response | request mask `FF FF FF FF` (0xFFFFFFFF = all types); response payload is the TLV list above |
 | `0xC5` | SystemOperation | request | **forbidden** — includes RestoreSettings `01` and ClearPairedRecords `02` |
-| `0xFF` | Custom | request / response | ANC set `17 03 [mode] [scene] [level]`; ANC read `FE 01 17`; EQ 10-band write `20 3F 7E …`; EQ read `FE 01 20`; SleepTimer `14 …` **forbidden** |
+| `0xFF` | Custom | request / response | ANC set `17 03 [mode] [scene] [level]`; ANC read `FE 01 17`; EQ v2 write `22 49 FF …`; EQ v1 fallback `20 3F FF …`; EQ reads `FE 01 22` then `FE 01 20`; SleepTimer `14 …` **forbidden** |
 
 `0x03` GetTargetInfo is the app handshake: the OpenRCSP-SDK `PROTOCOL.md` (§8.1/§10.1) and both
 Python references send `0x03 FF FF FF FF 00` then `0xC1 FF FF FF FF` about 80 ms apart. The
@@ -155,12 +155,49 @@ the reset frame and listens for 2 s; no auth crypto is implemented yet.
 
 ## Equalizer (10-band hardware DSP)
 
-The 10-band equalizer is written through Custom `0xFF` as a 65-byte payload:
+### Why the old v1 frame was replaced
 
-    payload = 20 3F 7E + <master i16 LE, x100> + 10 x (freq u16 LE, gain i16 LE x100, Q i16 LE x100)
+The v1 frame (`20 3F 7E 0000 …`) is byte-identical to four public implementations (Depth118,
+SurajPa05, 0-Name-Alex, Byte-256) and none of them has EQ confirmed working: Depth118 has open
+issue #1 "10 Band Equalizer not working" (23 Dec 2026), and Reddit reports say "The headset
+didn't confirm the equalizer change". On this hardware the v1 write and the `FE 01 20` read get
+no reply, no ack and no audible change. The one implementation with EQ confirmed on a real SA-HP
+P10 is iamnaveenoff/tonrail (Flutter, v1.1.0), which uses the v2 layout below; OpenRCSP-SDK
+names attr `0x22` "Parametric EQ v2" and describes the same layout, and JL SDK requires the
+custom mode before new coefficients are audible.
 
-The full frame is 74 bytes (header 7 + sequence 1 + payload 65 + end 1). Gains are in dB, bounded
-to ±8 dB (±800 centis). The master gain is fixed to `00 00` in this tool.
+### v2 write (default)
+
+The default 10-band write is Custom `0xFF` with attr `0x22`:
+
+    payload = 22 | n*7+3 (0x49 for 10 bands) | FF |
+              <master i16 LE centis> |
+              n x (freq u16 LE, gain i16 LE centis, Q i16 LE centis, type u8 0x02 peaking)
+
+The 10-band payload is 75 bytes and the full frame is 84 bytes (header 7 + sequence 1 + payload
+75 + end 1; the payload's second byte is `0x49` = 73 = 10*7 + 3). Gains are in dB from -10 to
++8 dB (-1000..+800 centis). Master gain is <= 0 dB and >= -12 dB (-1200..0 centis).
+
+Golden write frame (stock preset, sequence 1):
+
+    FEDCBAC0FF004C012249FFDAFD3C009001280002DC0018FC780002F4016400960002E8039CFF960002D007C800780002C4095E01500002881300007800024C1D2C01780002E02E0000780002803E0000780002EF
+
+Reference: tonrail `lib/protocol/commands.dart` `eq()`, `lib/device/headset_controller.dart`
+`_detectEq()` / `_masterFor()`.
+
+### v1 fallback
+
+When the v2 write gets no reply, `p10ctl` sends the same shape with attr `0x20`:
+
+    payload = 20 | 3F | FF | <master i16 LE centis> |
+              10 x (freq u16 LE, gain i16 LE centis, Q i16 LE centis)
+
+The payload is 65 bytes and the frame is 74 bytes (header 7 + sequence 1 + payload 65 + end 1).
+The legacy `20 3F 7E 0000` shape remains on the allowlist for reference compatibility, but no
+command sends it. Features such as reads and confirmation apply to the reply, not the echoed
+command.
+
+### Fixed band table
 
 | Band | Frequency (Hz) | Q |
 |---|---|---|
@@ -175,39 +212,62 @@ to ±8 dB (±800 centis). The master gain is fixed to `00 00` in this tool.
 | 8 | 12000 | 1.2 |
 | 9 | 16000 | 1.2 |
 
-Golden write frame (sequence 8, Harman Audiophile Target gains
-`4 2 0 0 1 3 4 2 1 0`):
+### Headroom master
 
-    FEDCBAC0FF004208203F7E00003C0090012800DC00C8007800F40100009600E80300009600D00764007800C4092C0150008813900178004C1DC8007800E02E64007800803E00007800EF
+The master gain is a global pre-attenuation computed as the negative peak of the summed RBJ
+peaking-filter response across the 10 bands (fs = 44100 Hz, sweep 20–20000 Hz multiplied by 1.03
+per step). The magnitude peak is rounded up to the next 0.5 dB (`-ceil(peak*2)/2`), clamped to
+the -12 dB wall, and is 0 for a flat curve. Master gain must be <= 0 dB.
 
-It is built from `pack_rcsp(0xFF, payload, 8)`: flags `C0`, opcode `FF`, body length `00 42`
-(sequence `08` + 65-byte payload), payload `20 3F 7E 00 00`, then each band as
-`<Hhh>`(frequency, gain centis, Q centis) little-endian, and the trailing `EF`.
+Found values: stock -5.5, Rock -6.5, Bass Boost -6.5, Vocal Enhance -8.5, Classical -5.0,
+Gaming -8.0, Harman -6.5, community-perfect -11.0, community-krishiii -9.0, community-highs
+-6.0, community-alt -5.5, all bands +8 -> -12.0.
 
-### EQ read (Custom Read)
+### Gain range
 
-The read request is Custom Read `FE 01 20`:
+Gains are -10..+8 dB, matching the reference app MinGain -10 / MaxGain +8; the stock preset needs
+-10 dB. Values outside the range are clamped by `eq set` with a warning.
 
-- Golden request (sequence `0x36`): `FEDCBAC0FF000436FE0120EF`
-- Reply custom type `0x20`, custom len `63`: one mode byte, one master `i16` LE (x100), then ten
-  bands of `(frequency u16 LE, gain i16 LE x100, Q u16 LE x100)`. Q is unsigned in the reply,
-  matching Depth118 `ReadUInt16`.
-- Golden reply (official app HCI capture, sequence `0x36`):
+### EQ reads (Custom Read)
 
-      FEDCBA00FF00430036203F7EA2FE3C005E013200DC0006FF7800F4016AFF8C00E80300008C00D00796008200C4092C0178008813C80082004C1D6AFFB400E02E2C017800803EC8006400EF
+Reads probe `FE 01 22` first and `FE 01 20` second. A reply must be a `0xFF` custom reply with the
+same sequence number. Reply payloads:
 
-  Parsed values: mode `126` (custom), master gain `-3.5` dB, gains
-  `(3.5, -2.5, -1.5, 0.0, 1.5, 3.0, 2.0, -1.5, 3.0, 2.0)`, Q values
-  `(0.5, 1.2, 1.4, 1.4, 1.3, 1.2, 1.3, 1.8, 1.2, 1.0)`, frequencies
-  `(60, 220, 500, 1000, 2000, 2500, 5000, 7500, 12000, 16000)`.
-- `p10ctl eq get` prints `not supported` if the headset does not answer the read probe.
+- v2 (`22 | 49 | FF | master | 7-byte bands`): `[type 0x22][len 0x49][mode 0xFF][master i16 LE
+  centis]` then 10 bands of `<HhhB>` (freq u16, gain i16, Q i16, type u8). Bands with freq 0 are
+  skipped.
+- v1 (`20 | 3F | mode | master | 6-byte bands`): the official-app capture layout, `len 0x3F`,
+  mode byte, master i16 LE, then 10 bands of `<HhH>` (freq u16, gain i16, Q u16).
+
+Golden v2 read reply (synthetic stock reply, sequence `0x36`):
+
+    FEDCBA00FF004D00362249FFDAFD3C009001280002DC0018FC780002F4016400960002E8039CFF960002D007C800780002C4095E01500002881300007800024C1D2C01780002E02E0000780002803E0000780002EF
+
+Golden v1 read request (sequence `0x36`): `FEDCBAC0FF000436FE0120EF`.
+Golden v2 read request (sequence `0x36`): `FEDCBAC0FF000436FE0122EF`.
+Golden v1 read reply (official app HCI capture, sequence `0x36`):
+
+    FEDCBA00FF00430036203F7EA2FE3C005E013200DC0006FF7800F4016AFF8C00E80300008C00D00796008200C4092C0178008813C80082004C1D6AFFB400E02E2C017800803EC8006400EF
+
+Parsed v1 values: mode `126` (custom), master gain `-3.5` dB, gains
+`(3.5, -2.5, -1.5, 0.0, 1.5, 3.0, 2.0, -1.5, 3.0, 2.0)`, Q values
+`(0.5, 1.2, 1.4, 1.4, 1.3, 1.2, 1.3, 1.8, 1.2, 1.0)`. Unparsable replies are printed as raw
+hex instead of being swallowed.
+
+### Write confirmation and one control link
+
+For a write, reply opcode `0xFF` with the same sequence number confirms the write when status is
+0; status != 0 is reported with the number, and no reply to either version is reported as such.
+Only one app can hold the BLE control link: close the official Spigen Audio app before using
+`p10ctl`; a stuck link can need the headphones forgotten while off, power-cycled and re-paired.
 
 ### Presets
 
 The preset tables are copied EQ curves from the vendor app and the r/headphonesindia community,
 not acoustic measurements by this project. Gains are in dB, in band order (60 Hz … 16000 Hz).
 
-Vendor app presets (8, from the vendor desktop app preset table):
+Vendor app presets (9, from the vendor desktop app preset table; "Spigen Default (stock)" comes
+from tonrail's factory "Signature" preset):
 
 | Preset | 60 | 220 | 500 | 1000 | 2000 | 2500 | 5000 | 7500 | 12000 | 16000 |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -219,6 +279,7 @@ Vendor app presets (8, from the vendor desktop app preset table):
 | Classical | 3 | 2 | 1 | 0 | 0 | 1 | 2 | 3 | 2 | 1 |
 | Vocal Enhance | -2 | -1 | 0 | 2 | 4 | 4 | 3 | 1 | 0 | -1 |
 | Gaming Footstep & Spatial | 2 | 0 | -2 | 1 | 3 | 4 | 4 | 3 | 2 | 3 |
+| Spigen Default (stock) | 4 | -10 | 1 | -1 | 2 | 3.5 | 0 | 3 | 0 | 0 |
 
 Community presets (7, r/headphonesindia community):
 
@@ -232,9 +293,11 @@ Community presets (7, r/headphonesindia community):
 | community-vocal | u/Tight-Refuse (a) | -2 | -3 | 1 | 3 | 2 | 2 | 2 | 1 | 0 | 0 |
 | community-alt | u/Tight-Refuse (b) | 3 | -1 | -3 | -1 | 2 | 3 | 2 | 2 | 2 | 1 |
 
+Community and vendor curves are copied, not measured.
+
 ### Persistence, recovery and transport notes
 
-- The EQ is stored on the chip and survives power cycles. `Default Flat` is the recovery preset:
+- The EQ is stored on chip and survives power cycles. `Default Flat` is the recovery preset:
   `./p10ctl eq preset "Default Flat"`.
 - MTU is 247 on this device (logged at subscribe as `notify: MTU <path> = <value>`). No chunking
   is implemented; `_write` refuses a frame larger than MTU-3 with a clear error instead of
@@ -270,8 +333,11 @@ Only the frames below. Anything else raises before a D-Bus call is made.
 | `0xC0` | exactly `04 02 [key] [action] [function]` with key ∈ {3,5,7}, action ∈ {1,2,3,5}, function in 0..127 | button remapping (documented in the reference, not yet exposed by the CLI) |
 | `0xFF` | `17 03 [m] [s] [l]` with `(m,s)` one of the six ANC scene pairs in the table above and `l` in 0..4 | set ANC profile |
 | `0xFF` | exactly `FE 01 17` | read the active ANC profile (read-only) |
-| `0xFF` | 65-byte payload `20 3F 7E 00 00` + 10 fixed freq/Q bands, gains ±8 dB (`<Hhh>` per band with the fixed tables above) | set the 10-band equalizer |
-| `0xFF` | exactly `FE 01 20` (read-only) | read the equalizer |
+| `0xFF` | 75-byte v2 payload `22 49 FF` + master `i16` in -1200..0 + 10 bands of `<HhhB>` (fixed freq/Q tables, gain -1000..+800, type `0x02`) | set the 10-band equalizer (v2, default) |
+| `0xFF` | 65-byte v1 payload `20 3F FF` + master `i16` in -1200..0 + 10 bands of `<Hhh>` (fixed freq/Q tables, gain -1000..+800) | set the 10-band equalizer (v1 fallback) |
+| `0xFF` | 65-byte legacy payload `20 3F 7E 00 00` + 10 bands of `<Hhh>` (fixed freq/Q tables, gain -1000..+800) | legacy v1 0x7E shape (accepted, not sent) |
+| `0xFF` | exactly `FE 01 22` (read-only) | read the equalizer (v2 probe) |
+| `0xFF` | exactly `FE 01 20` (read-only) | read the equalizer (v1 probe) |
 
 The `0x03` and `0x06` rows are narrow exceptions: `0x03` accepts exactly that one payload, and
 `0x06` is accepted only as the exact auth reset frame above (every other `0x06` frame and every
@@ -287,8 +353,9 @@ before it can be sent.
   reset / restore defaults) and ClearPairedRecords `02` (clear pairing records).
 - `0xFF` SleepTimer subtype `0x14` (`20`), including `14 04 …` — timer `0` powers the headphones
   off; must stay forbidden.
-- Any `0xFF` EQ subtype `0x20` payload that is not the exact 65-byte shape in §2 (wrong length,
-  mode, master gain, frequency, gain or Q) is refused; there are no wildcards under `0xFF 0x20`.
+- Any `0xFF` EQ attr `0x20` or `0x22` payload that is not one of the exact shapes in §2 (wrong
+  length, attr, mode, master gain, frequency, gain, Q or type) is refused; there are no wildcards
+  under `0xFF 0x20`/`0x22`. Everything else — including other EQ attrs such as `0x23` — is refused.
 - Reboot / power off: `0xE7`; opcode `0x06` is refused for every frame except the exact auth reset
   frame in §2.
 - Any opcode not in the table in §2 — including reserved, unknown, or "probe" frames.
@@ -332,7 +399,10 @@ before it can be sent.
 - SurajPa05/Spigen-Audio-CTRL-Linux (MIT) — older protocol reference (ANC/gaming/EQ/key frames,
   BlueZ flow, `0x03` + `0xC1` handshake).
 - 0-Name-Alex/Spigen-Audio-CTRL-Windows (MIT) — bleak flow, UUID matching notes.
+- iamnaveenoff/tonrail (v1.1.0, Flutter) — the working EQ v2 layout (attr `0x22`, mode `0xFF`,
+  7-byte typed bands), headroom master calculation (`EqMath`), and the stock "Signature" preset.
+- Byte-256 — another public implementation with the same v1 EQ frame.
 - JonyBepary/OpenRCSP-SDK — OpenRCSP-SDK `PROTOCOL.md` (§8.1/§10.1 GetTargetInfo handshake,
-  §11.1 RcspAuth reset/challenge/response).
+  §11.1 RcspAuth reset/challenge/response; "Parametric EQ v2" attr `0x22`).
 - JieLi RCSP ecosystem: JieLi-Tech Android-JL_Bluetooth / Android-JL_OTA, libboat, QCY JieLi notes.
 - BlueZ 5.88 source (device.c, bearer.c) and docs (org.bluez.Device, org.bluez.Bearer.LE).

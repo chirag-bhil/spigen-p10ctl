@@ -18,7 +18,10 @@ class FakeDevice:
         self.battery_level = battery
         self.hardware_info = hardware or protocol.AdvInfo(gaming_mode=True)
         self.anc_reading = None
-        self.eq_profile = None
+        self.eq_read_result = None
+        self.eq_read_results = []
+        self.eq_apply_result = None
+        self.eq_apply_results = []
         self.calls = []
         self.opened = False
         self.closed = False
@@ -65,10 +68,15 @@ class FakeDevice:
 
     def eq_read(self, timeout=None):
         self.calls.append(("eq_read",))
-        return self.eq_profile
+        if self.eq_read_results:
+            return self.eq_read_results.pop(0)
+        return self.eq_read_result
 
-    def eq_set(self, gains):
-        self.calls.append(("eq_set", tuple(gains)))
+    def eq_apply(self, gains, master=None):
+        self.calls.append(("eq_apply", tuple(gains)))
+        if self.eq_apply_results:
+            return self.eq_apply_results.pop(0)
+        return self.eq_apply_result
 
 
 def run_main(argv, device):
@@ -332,59 +340,132 @@ class TestCli(unittest.TestCase):
         for name in ("get", "set", "preset", "list"):
             self.assertIn(name, result.stdout)
 
+    STOCK_GAINS = protocol.VENDOR_EQ_PRESETS["Spigen Default (stock)"]
+    STOCK_FORMATTED = (
+        "60=+4.00 220=-10.00 500=+1.00 1000=-1.00 2000=+2.00 "
+        "2500=+3.50 5000=+0.00 7500=+3.00 12000=+0.00 16000=+0.00"
+    )
+
     def test_eq_get_prints_profile(self):
         device = FakeDevice()
-        device.eq_profile = protocol.parse_eq_read(
-            bytes.fromhex(
-                "FEDCBA00FF00430036203F7EA2FE3C005E0132"
-                "00DC0006FF7800F4016AFF8C00E80300008C00"
-                "D00796008200C4092C0178008813C80082004C"
-                "1D6AFFB400E02E2C017800803EC8006400EF"
-            )
+        device.eq_read_result = protocol.EqReadResult(
+            version="v2",
+            profile=protocol.EqProfile(gains=self.STOCK_GAINS),
+            raw=b"\x22\x49\xff",
         )
         code, out, _err = run_main(["eq", "get"], device)
         self.assertEqual(code, 0)
         self.assertEqual(
             out,
-            "EQ: 60=+3.50 220=-2.50 500=-1.50 1000=+0.00 "
-            "2000=+1.50 2500=+3.00 5000=+2.00 7500=-1.50 "
-            "12000=+3.00 16000=+2.00\n",
+            f"EQ: {self.STOCK_FORMATTED} (reported by device, v2/0x22)\n",
         )
         self.assertIn(("eq_read",), device.calls)
-        self.assertNotIn("eq_set", [call[0] for call in device.calls])
+        self.assertNotIn("eq_apply", [call[0] for call in device.calls])
         self.assertTrue(device.closed)
 
-    def test_eq_get_not_supported(self):
+    def test_eq_get_unparsable_reply(self):
+        device = FakeDevice()
+        device.eq_read_result = protocol.EqReadResult(
+            version="v2",
+            profile=None,
+            raw=bytes.fromhex("2249ff"),
+        )
+        code, out, err = run_main(["eq", "get"], device)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn(
+            "EQ: unparsable reply from device (v2/0x22): 2249ff", err
+        )
+        self.assertTrue(device.closed)
+
+    def test_eq_get_no_reply(self):
         device = FakeDevice()
         code, out, err = run_main(["eq", "get"], device)
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertIn(
-            "EQ: not supported (no reply to the FE 01 20 read probe)", err
+            "EQ: no reply (tried FE 01 22 and FE 01 20)", err
         )
         self.assertTrue(device.closed)
 
     def test_eq_set_dispatch_order_and_output(self):
         device = FakeDevice()
         gains = (3.0, -2.0, 1.0, 2.0, 4.0, 4.0, 3.0, 2.0, 3.0, 2.0)
-        device.eq_profile = protocol.EqProfile(gains=gains)
+        device.eq_apply_result = protocol.EqApplyResult(
+            ok=True,
+            version="v2",
+            status=0,
+            master=-5.5,
+            payload=b"",
+            tried=("v2",),
+        )
+        device.eq_read_result = protocol.EqReadResult(
+            version="v2",
+            profile=protocol.EqProfile(gains=gains),
+            raw=b"\x22\x49\xff",
+        )
         code, out, err = run_main(
             ["eq", "set", "3", "-2", "1", "2", "4", "4", "3", "2", "3", "2"],
             device,
         )
         self.assertEqual(code, 0)
-        self.assertIn(("eq_set", gains), device.calls)
+        self.assertIn(("eq_apply", gains), device.calls)
         self.assertEqual(err, "")
+        lines = out.splitlines()
         self.assertEqual(
-            out,
-            "EQ set (device reports: "
-            "60=+3.00 220=-2.00 500=+1.00 1000=+2.00 2000=+4.00 "
-            "2500=+4.00 5000=+3.00 7500=+2.00 12000=+3.00 16000=+2.00)\n",
+            lines[0],
+            "EQ set via v2/0x22 confirmed (status 0, master -5.50 dB)",
         )
+        self.assertTrue(lines[1].startswith("EQ read-back: "))
+        self.assertTrue(lines[1].endswith("(v2/0x22)"))
         self.assertLess(
-            device.calls.index(("eq_set", gains)),
+            device.calls.index(("eq_apply", gains)),
             device.calls.index(("eq_read",)),
         )
+
+    def test_eq_set_refused_by_device(self):
+        device = FakeDevice()
+        device.eq_apply_result = protocol.EqApplyResult(
+            ok=False,
+            version="v2",
+            status=3,
+            master=-5.5,
+            payload=b"",
+            tried=("v2",),
+        )
+        code, out, _err = run_main(
+            ["eq", "set", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"],
+            device,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(
+            "EQ set via v2/0x22 refused by device (status 3, master -5.50 dB)",
+            out,
+        )
+        self.assertIn("EQ read-back: no reply", out)
+
+    def test_eq_set_no_reply(self):
+        device = FakeDevice()
+        device.eq_apply_result = protocol.EqApplyResult(
+            ok=False,
+            version="none",
+            status=None,
+            master=-5.5,
+            payload=None,
+            tried=("v2", "v1"),
+        )
+        code, out, _err = run_main(
+            ["eq", "set", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"],
+            device,
+        )
+        self.assertEqual(code, 1)
+        lines = out.splitlines()
+        self.assertEqual(
+            lines[0],
+            "EQ set: no reply to the v2/0x22 or v1/0x20 write "
+            "(master -5.50 dB)",
+        )
+        self.assertEqual(lines[1], "EQ read-back: no reply")
 
     def test_eq_set_argparse_rejects_bad_values(self):
         bad = [
@@ -400,75 +481,106 @@ class TestCli(unittest.TestCase):
                 self.assertEqual(device.calls, [])
 
     def test_eq_set_clamps_and_warns(self):
-        device = FakeDevice()
-        code, out, err = run_main(
-            ["eq", "set", "9", "0", "0", "0", "0", "0", "0", "0", "0", "0"],
-            device,
-        )
-        self.assertEqual(code, 0)
-        self.assertIn(
-            (
-                "eq_set",
-                (8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
-            ),
-            device.calls,
-        )
-        self.assertIn("warning", err)
-        self.assertIn("clamped", err)
-        self.assertIn("±8 dB", err)
-        self.assertEqual(out, "EQ set (device reports: not supported)\n")
-
-    def test_eq_set_reports_not_supported_without_read_reply(self):
-        device = FakeDevice()
-        code, out, _err = run_main(
-            ["eq", "set", "0", "0", "0", "0", "0", "0", "0", "0", "0", "0"],
-            device,
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(out, "EQ set (device reports: not supported)\n")
+        for raw, expected in (("9", 8.0), ("-11", -10.0)):
+            with self.subTest(raw=raw):
+                device = FakeDevice()
+                device.eq_apply_result = protocol.EqApplyResult(
+                    ok=True,
+                    version="v2",
+                    status=0,
+                    master=0.0,
+                    payload=b"",
+                    tried=("v2",),
+                )
+                args = ["eq", "set", raw] + ["0"] * 9
+                code, _out, err = run_main(args, device)
+                self.assertEqual(code, 0)
+                self.assertIn(
+                    (
+                        "eq_apply",
+                        (expected,) + (0.0,) * 9,
+                    ),
+                    device.calls,
+                )
+                self.assertIn("warning", err)
+                self.assertIn("clamped to -10..+8 dB", err)
 
     def test_eq_preset_rock(self):
         device = FakeDevice()
-        device.eq_profile = protocol.EqProfile(
-            gains=protocol.EQ_PRESETS["Rock"]
+        rock = protocol.EQ_PRESETS["Rock"]
+        device.eq_apply_result = protocol.EqApplyResult(
+            ok=True,
+            version="v2",
+            status=0,
+            master=-6.5,
+            payload=b"",
+            tried=("v2",),
+        )
+        device.eq_read_result = protocol.EqReadResult(
+            version="v2",
+            profile=protocol.EqProfile(gains=rock),
+            raw=b"\x22\x49\xff",
         )
         code, out, _err = run_main(["eq", "preset", "rock"], device)
         self.assertEqual(code, 0)
-        self.assertIn(
-            ("eq_set", protocol.EQ_PRESETS["Rock"]), device.calls
-        )
+        self.assertIn(("eq_apply", rock), device.calls)
+        lines = out.splitlines()
         self.assertEqual(
-            out,
-            "EQ preset Rock set (device reports: "
-            "60=+4.00 220=+2.00 500=-1.00 1000=-2.00 2000=+0.00 "
-            "2500=+1.00 5000=+2.00 7500=+3.00 12000=+4.00 16000=+4.00)\n",
+            lines[0],
+            "EQ preset Rock set via v2/0x22 confirmed "
+            "(status 0, master -6.50 dB)",
         )
+        self.assertTrue(lines[1].startswith("EQ read-back: "))
+        self.assertTrue(lines[1].endswith("(v2/0x22)"))
 
-    def test_eq_preset_default_flat(self):
-        device = FakeDevice()
-        code, out, _err = run_main(
-            ["eq", "preset", "default-flat"], device
-        )
-        self.assertEqual(code, 0)
-        self.assertIn(("eq_set", (0.0,) * 10), device.calls)
-        self.assertEqual(
-            out, "EQ preset Default Flat set (device reports: not supported)\n"
-        )
+    def test_eq_preset_stock_and_default_flat(self):
+        for slug, name in (
+            ("spigen-default-stock", "Spigen Default (stock)"),
+            ("default-flat", "Default Flat"),
+        ):
+            with self.subTest(slug=slug):
+                device = FakeDevice()
+                device.eq_apply_result = protocol.EqApplyResult(
+                    ok=True,
+                    version="v2",
+                    status=0,
+                    master=-5.5,
+                    payload=b"",
+                    tried=("v2",),
+                )
+                code, _out, _err = run_main(
+                    ["eq", "preset", slug], device
+                )
+                self.assertEqual(code, 0)
+                self.assertIn(
+                    ("eq_apply", protocol.EQ_PRESETS[name]),
+                    device.calls,
+                )
 
     def test_eq_preset_community_krishiii(self):
         device = FakeDevice()
         gains = protocol.COMMUNITY_EQ_PRESETS["community-krishiii"]
-        device.eq_profile = protocol.EqProfile(gains=gains)
+        device.eq_apply_result = protocol.EqApplyResult(
+            ok=True,
+            version="v2",
+            status=0,
+            master=-9.0,
+            payload=b"",
+            tried=("v2",),
+        )
+        device.eq_read_result = protocol.EqReadResult(
+            version="v2",
+            profile=protocol.EqProfile(gains=gains),
+            raw=b"\x22\x49\xff",
+        )
         code, out, _err = run_main(
             ["eq", "preset", "community-krishiii"], device
         )
         self.assertEqual(code, 0)
-        self.assertIn(("eq_set", gains), device.calls)
-        self.assertEqual(
+        self.assertIn(("eq_apply", gains), device.calls)
+        self.assertIn(
+            "EQ preset community-krishiii set via v2/0x22 confirmed",
             out,
-            "EQ preset community-krishiii set (device reports: "
-            "60=+3.00 220=-2.00 500=+1.00 1000=+2.00 2000=+4.00 "
-            "2500=+4.00 5000=+3.00 7500=+2.00 12000=+3.00 16000=+2.00)\n",
         )
 
     def test_eq_preset_unknown(self):
@@ -476,7 +588,7 @@ class TestCli(unittest.TestCase):
         code, _out, err = run_main(["eq", "preset", "nope"], device)
         self.assertEqual(code, 1)
         self.assertIn("unknown preset", err)
-        self.assertNotIn("eq_set", [call[0] for call in device.calls])
+        self.assertNotIn("eq_apply", [call[0] for call in device.calls])
 
     def test_eq_list_local_without_open(self):
         device = FakeDevice()
@@ -487,6 +599,9 @@ class TestCli(unittest.TestCase):
         self.assertEqual(device.calls, [])
         self.assertIn("Vendor app presets:", out)
         self.assertIn("Community presets (r/headphonesindia):", out)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 18)
+        self.assertIn("Spigen Default (stock)", out)
         for name in protocol.EQ_PRESETS:
             self.assertIn(name, out)
 

@@ -95,6 +95,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _eq_label(version: str) -> str:
+    return "v2/0x22" if version == "v2" else "v1/0x20"
+
+
 def _format_eq_gains(gains) -> str:
     return " ".join(
         f"{freq}={gain:+.2f}"
@@ -123,6 +127,41 @@ def _describe_anc(reading) -> str:
         return f"{name} (level {level})"
     raw = " ".join(f"{b:02x}" for b in reading)
     return f"unknown (raw {raw})"
+
+
+def _apply_eq(device, gains, prefix: str) -> int:
+    result = device.eq_apply(gains)
+    if result.version == "none":
+        print(
+            f"{prefix}: no reply to the v2/0x22 or v1/0x20 write "
+            f"(master {result.master:+.2f} dB)"
+        )
+    else:
+        label = _eq_label(result.version)
+        if result.ok:
+            print(
+                f"{prefix} via {label} confirmed "
+                f"(status 0, master {result.master:+.2f} dB)"
+            )
+        else:
+            print(
+                f"{prefix} via {label} refused by device "
+                f"(status {result.status}, master {result.master:+.2f} dB)"
+            )
+    readback = device.eq_read()
+    if readback is None:
+        print("EQ read-back: no reply")
+    elif readback.profile is None:
+        print(
+            "EQ read-back: unparsable reply "
+            f"({_eq_label(readback.version)}): {readback.raw.hex()}"
+        )
+    else:
+        print(
+            f"EQ read-back: {_format_eq_gains(readback.profile.gains)} "
+            f"({_eq_label(readback.version)})"
+        )
+    return 0 if result.ok else 1
 
 
 def _default_device_factory(address, timeout):
@@ -188,44 +227,44 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
 
         if args.command == "eq":
             if args.eq_command == "get":
-                profile = device.eq_read()
-                if profile is None:
+                result = device.eq_read()
+                if result is None:
                     print(
-                        "EQ: not supported (no reply to the FE 01 20 read probe)",
+                        "EQ: no reply (tried FE 01 22 and FE 01 20)",
                         file=sys.stderr,
                     )
                     return 1
-                print(f"EQ: {_format_eq_gains(profile.gains)}")
+                label = _eq_label(result.version)
+                if result.profile is None:
+                    print(
+                        "EQ: unparsable reply from device "
+                        f"({label}): {result.raw.hex()}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(
+                    f"EQ: {_format_eq_gains(result.profile.gains)} "
+                    f"(reported by device, {label})"
+                )
                 return 0
 
             if args.eq_command == "set":
                 gains = protocol.normalize_eq_gains(args.gains)
-                if any(abs(g) > protocol.EQ_GAIN_MAX for g in args.gains):
+                if any(
+                    g < protocol.EQ_GAIN_MIN or g > protocol.EQ_GAIN_MAX
+                    for g in args.gains
+                ):
                     print(
-                        "p10ctl: warning: EQ gains are clamped to ±8 dB",
+                        "p10ctl: warning: EQ gains are clamped to -10..+8 dB",
                         file=sys.stderr,
                     )
-                device.eq_set(gains)
-                profile = device.eq_read()
-                reported = (
-                    "not supported"
-                    if profile is None
-                    else _format_eq_gains(profile.gains)
-                )
-                print(f"EQ set (device reports: {reported})")
-                return 0
+                return _apply_eq(device, gains, "EQ set")
 
             if args.eq_command == "preset":
                 name, gains = protocol.resolve_eq_preset(args.name)
-                device.eq_set(gains)
-                profile = device.eq_read()
-                reported = (
-                    "not supported"
-                    if profile is None
-                    else _format_eq_gains(profile.gains)
+                return _apply_eq(
+                    device, gains, f"EQ preset {name} set"
                 )
-                print(f"EQ preset {name} set (device reports: {reported})")
-                return 0
 
         if args.command == "battery":
             level = device.battery()
