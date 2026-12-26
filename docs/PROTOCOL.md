@@ -166,6 +166,28 @@ P10 is iamnaveenoff/tonrail (Flutter, v1.1.0), which uses the v2 layout below; O
 names attr `0x22` "Parametric EQ v2" and describes the same layout, and JL SDK requires the
 custom mode before new coefficients are audible.
 
+### Confirmed on hardware
+
+- The v2 path is confirmed on a real SA-HP P10 (26 Dec 2026): the `0x22` write gets a `0xFF`
+  reply with the same sequence number and status 0, and the curve changes audibly; `eq preset
+  rock` read-back returned the full 10-band Rock curve.
+- Real stock-curve read reply (capture, sequence byte `01`):
+
+      fedcba00ff00380001223401dafd3c009001280002dc0018fc780002f4016400960002e8039cff960002d007c800780002c4095e015000024c1d2c01780002ef
+
+  Payload starts `22 34 01 DA FD …`; length byte `0x34` = 3 + 7×7; the mode byte on the read
+  reply is **`0x01`** (not `0xFF` — the mode byte is what the device reports); master `-5.50` dB;
+  seven 7-byte bands: `60 +4.00 Q0.40 t2`, `220 -10.00 Q1.20 t2`, `500 +1.00 Q1.50 t2`,
+  `1000 -1.00 Q1.50 t2`, `2000 +2.00 Q1.20 t2`, `2500 +3.50 Q0.80 t2`, `7500 +3.00 Q1.20 t2`.
+  There is no 5000/12000/16000 band in the stock tuning; read-back is formatted from the
+  frequencies the device actually sent.
+- No-op write: the device does not ack an EQ write that does not change the curve (writing the
+  stock curve while already on it gets no reply for either version). `p10ctl` therefore reads
+  the EQ back after a silent write and compares by frequency (omitted band = 0 dB): a match is
+  reported as `confirmed (read-back matches)` and the v1 fallback is **not** sent; only a
+  mismatch or a failed read falls back to the v1-0xFF frame, which gets the same
+  reply/read-back treatment.
+
 ### v2 write (default)
 
 The default 10-band write is Custom `0xFF` with attr `0x22`:
@@ -258,6 +280,8 @@ hex instead of being swallowed.
 
 For a write, reply opcode `0xFF` with the same sequence number confirms the write when status is
 0; status != 0 is reported with the number, and no reply to either version is reported as such.
+Because a no-op write gets no reply, a silent version is read back and compared by frequency (see
+Confirmed on hardware); a match confirms it without sending the v1 fallback.
 Only one app can hold the BLE control link: close the official Spigen Audio app before using
 `p10ctl`; a stuck link can need the headphones forgotten while off, power-cycled and re-paired.
 

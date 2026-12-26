@@ -114,14 +114,17 @@ response; `status` adds `(charging)` when the battery reports it is charging. Ru
 user, not with `sudo`.
 
 The EQ gains are given in band order (60, 220, 500, 1000, 2000, 2500, 5000, 7500, 12000,
-16000 Hz) and clamped to -10..+8 dB. `eq list` shows the 9 vendor-app presets (including
-"Spigen Default (stock)") and 7 r/headphonesindia community presets. The default write is the
-v2 (attr `0x22`) frame with an automatic v1 (`0x20`) fallback if the v2 write gets no reply;
-confirmation comes from the device reply, and a read-back is printed after setting. Close the
-official Spigen Audio app before using `p10ctl` — only one app can hold the BLE control link at
-a time. The EQ is stored on the chip, so `./p10ctl eq preset "Default Flat"` is the way back to
-flat; `eq get` prints raw hex for an unparsable reply and "no reply" if neither read probe
-(`FE 01 22`, then `FE 01 20`) is answered.
+16000 Hz) and clamped to -10..+8 dB. The v2 (`0x22`) frame is confirmed working on the SA-HP
+P10: a `0xFF` reply with status 0 confirms the write, and a v1 (`0x20`) fallback is sent only
+if v2 gets no reply and the read-back does not match. A no-op write that does not change the
+curve gets no reply from the device, so `p10ctl` reads the EQ back and compares it by frequency;
+a match is reported as `confirmed (read-back matches)`. Read-back prints the bands the device
+actually reported — the stock curve has seven bands from 60 to 7500 Hz. `eq list` shows the 9
+vendor-app presets (including "Spigen Default (stock)") and 7 r/headphonesindia community
+presets. Close the official Spigen Audio app before using `p10ctl` — only one app can hold the
+BLE control link at a time. The EQ is stored on the chip, so `./p10ctl eq preset "Default Flat"`
+remains the recovery path back to flat; `eq get` prints raw hex for an unparsable reply and "no
+reply" if neither read probe (`FE 01 22`, then `FE 01 20`) is answered.
 
 ## Safety
 

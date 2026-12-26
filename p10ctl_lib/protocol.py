@@ -152,6 +152,7 @@ class EqApplyResult:
     master: float
     payload: bytes | None
     tried: tuple[str, ...]
+    readback_confirmed: bool = False
 
 
 def pack_rcsp(opcode: int, payload: bytes, sequence: int = 1, has_response: bool = True) -> bytes:
@@ -906,6 +907,24 @@ def parse_eq_read_v2(data) -> EqProfile | None:
         master_gain=master_gain,
         types=tuple(types),
     )
+
+
+def eq_curve_matches(gains, profile) -> bool:
+    """True when a read-back EqProfile has the same curve as the requested gains."""
+    if profile is None or not isinstance(profile, EqProfile):
+        return False
+    requested = normalize_eq_gains(gains)
+    actual = {
+        int(freq): int(round(gain * 100))
+        for freq, gain in zip(profile.frequencies, profile.gains)
+    }
+    for freq, gain in zip(EQ_FREQUENCIES, requested):
+        if actual.get(freq, 0) != int(round(gain * 100)):
+            return False
+    for freq, gain_centis in actual.items():
+        if freq not in EQ_FREQUENCIES and gain_centis != 0:
+            return False
+    return True
 
 
 def parse_eq_reply(data) -> EqProfile | None:

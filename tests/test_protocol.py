@@ -1224,6 +1224,79 @@ class TestEq(unittest.TestCase):
             with self.subTest(data=data.hex() if data else data):
                 self.assertIsNone(protocol.parse_eq_read(data))
 
+    REAL_STOCK_V2_REPLY = bytes.fromhex(
+        "fedcba00ff00380001223401dafd3c009001280002dc0018fc780002"
+        "f4016400960002e8039cff960002d007c800780002c4095e015000024c1d"
+        "2c01780002ef"
+    )
+
+    def test_parse_real_hardware_v2_reply(self):
+        profile = protocol.parse_eq_reply(self.REAL_STOCK_V2_REPLY)
+        self.assertIsNotNone(profile)
+        self.assertEqual(
+            profile.gains, (4.0, -10.0, 1.0, -1.0, 2.0, 3.5, 3.0)
+        )
+        self.assertEqual(
+            profile.frequencies, (60, 220, 500, 1000, 2000, 2500, 7500)
+        )
+        self.assertEqual(profile.q_values, (0.4, 1.2, 1.5, 1.5, 1.2, 0.8, 1.2))
+        self.assertEqual(profile.mode, 1)
+        self.assertEqual(profile.master_gain, -5.5)
+        self.assertEqual(profile.types, (2,) * 7)
+
+    def test_eq_curve_matches(self):
+        stock = protocol.EQ_PRESETS["Spigen Default (stock)"]
+        stock_reply = protocol.parse_eq_reply(self.REAL_STOCK_V2_REPLY)
+        self.assertTrue(protocol.eq_curve_matches(stock, stock_reply))
+        rock = protocol.EQ_PRESETS["Rock"]
+        rock_profile = protocol.EqProfile(gains=rock)
+        self.assertTrue(protocol.eq_curve_matches(rock, rock_profile))
+        self.assertFalse(protocol.eq_curve_matches(rock, stock_reply))
+
+        changed = list(stock_reply.gains)
+        changed[-1] = 2.0
+        different = protocol.EqProfile(
+            gains=tuple(changed),
+            frequencies=stock_reply.frequencies,
+            q_values=stock_reply.q_values,
+            mode=stock_reply.mode,
+            master_gain=stock_reply.master_gain,
+            types=stock_reply.types,
+        )
+        self.assertFalse(protocol.eq_curve_matches(stock, different))
+
+        extra_zero = protocol.EqProfile(
+            gains=stock_reply.gains + (0.0,),
+            frequencies=stock_reply.frequencies + (440,),
+            q_values=stock_reply.q_values + (1.0,),
+            mode=stock_reply.mode,
+            master_gain=stock_reply.master_gain,
+            types=stock_reply.types + (2,),
+        )
+        self.assertTrue(protocol.eq_curve_matches(stock, extra_zero))
+        extra_nonzero = protocol.EqProfile(
+            gains=stock_reply.gains + (1.0,),
+            frequencies=stock_reply.frequencies + (440,),
+            q_values=stock_reply.q_values + (1.0,),
+            mode=stock_reply.mode,
+            master_gain=stock_reply.master_gain,
+            types=stock_reply.types + (2,),
+        )
+        self.assertFalse(protocol.eq_curve_matches(stock, extra_nonzero))
+        self.assertFalse(protocol.eq_curve_matches(stock, None))
+        self.assertFalse(protocol.eq_curve_matches(stock, "not a profile"))
+
+    def test_eq_apply_result_readback_confirmed_default(self):
+        result = protocol.EqApplyResult(
+            ok=True,
+            version="v2",
+            status=0,
+            master=-5.5,
+            payload=b"",
+            tried=("v2",),
+        )
+        self.assertFalse(result.readback_confirmed)
+
     def test_preset_tables(self):
         self.assertEqual(len(protocol.VENDOR_EQ_PRESETS), 9)
         self.assertEqual(len(protocol.COMMUNITY_EQ_PRESETS), 7)

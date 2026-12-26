@@ -2130,7 +2130,7 @@ class TestBleOpen(unittest.TestCase):
 
             def on_write(path, value, options):
                 writes.append(value)
-                if len(writes) == 2:
+                if value[8:11] == b"\x20\x3f\xff":
                     dev._on_properties_changed(
                         bluez.CHARACTERISTIC,
                         {
@@ -2147,22 +2147,25 @@ class TestBleOpen(unittest.TestCase):
             self.bus.on_write = on_write
             with contextlib.redirect_stderr(io.StringIO()):
                 result = dev.eq_apply(stock)
-            self.assertEqual(len(writes), 2)
+            self.assertEqual(len(writes), 4)
             self.assertEqual(
                 writes[0], ble.protocol.encode_eq_v2(stock, -5.5, 0x36)
             )
+            self.assertEqual(writes[1], ble.protocol.encode_eq_read_v2(0x37))
+            self.assertEqual(writes[2], ble.protocol.encode_eq_read(0x38))
             self.assertEqual(
-                writes[1], ble.protocol.encode_eq_v1(stock, -5.5, 0x37)
+                writes[3], ble.protocol.encode_eq_v1(stock, -5.5, 0x39)
             )
             self.assertTrue(writes[0].hex().upper().startswith("FEDCBAC0FF"))
             self.assertEqual(writes[0][8], 0x22)
             self.assertEqual(writes[0][10], 0xFF)
-            self.assertEqual(writes[1][8], 0x20)
-            self.assertEqual(writes[1][10], 0xFF)
+            self.assertEqual(writes[3][8], 0x20)
+            self.assertEqual(writes[3][10], 0xFF)
             self.assertTrue(result.ok)
             self.assertEqual(result.version, "v1")
             self.assertEqual(result.status, 0)
             self.assertEqual(result.tried, ("v2", "v1"))
+            self.assertFalse(result.readback_confirmed)
         finally:
             dev.close()
 
@@ -2186,12 +2189,155 @@ class TestBleOpen(unittest.TestCase):
             self.assertEqual(result.tried, ("v2", "v1"))
             self.assertEqual(result.master, -5.5)
             self.assertIsNone(result.payload)
+            self.assertFalse(result.readback_confirmed)
             calls = self.bus.find(
                 bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
             )
-            self.assertEqual(len(calls), 2)
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(
+                [call[3] for call in calls],
+                [
+                    ble.protocol.encode_eq_v2(stock, -5.5, 1),
+                    ble.protocol.encode_eq_read_v2(2),
+                    ble.protocol.encode_eq_read(3),
+                    ble.protocol.encode_eq_v1(stock, -5.5, 4),
+                    ble.protocol.encode_eq_read_v2(5),
+                    ble.protocol.encode_eq_read(6),
+                ],
+            )
             self.assertIn(
                 "eq: apply: no reply to v2 (0x22) or v1 (0x20) write",
+                err.getvalue(),
+            )
+        finally:
+            dev.close()
+
+    def test_eq_apply_no_reply_confirmed_by_read_back(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            stock = ble.protocol.EQ_PRESETS["Spigen Default (stock)"]
+            reply = bytes.fromhex(
+                "fedcba00ff00380001223401dafd3c009001280002dc0018fc780002"
+                "f4016400960002e8039cff960002d007c800780002c4095e015000024c1d"
+                "2c01780002ef"
+            )
+            expected_payload = ble.protocol.parse_frame(reply).payload
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                if value[8:11] == b"\xfe\x01\x22":
+                    dev._on_properties_changed(
+                        bluez.CHARACTERISTIC,
+                        {"Value": reply},
+                        [],
+                        path=notify_path,
+                    )
+
+            self.bus.on_write = on_write
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.eq_apply(stock)
+            self.assertEqual(
+                writes,
+                [
+                    ble.protocol.encode_eq_v2(stock, -5.5, 1),
+                    ble.protocol.encode_eq_read_v2(2),
+                ],
+            )
+            self.assertTrue(result.ok)
+            self.assertEqual(result.version, "v2")
+            self.assertIsNone(result.status)
+            self.assertTrue(result.readback_confirmed)
+            self.assertEqual(result.tried, ("v2",))
+            self.assertEqual(result.payload, expected_payload)
+            self.assertFalse(any(write[8:10] == b"\x20\x3f" for write in writes))
+            report = err.getvalue()
+            self.assertIn(
+                "eq: apply v2 seq=1 no reply — reading back", report
+            )
+            self.assertIn("eq: apply v2 confirmed by read-back:", report)
+        finally:
+            dev.close()
+
+    def test_eq_apply_no_reply_mismatch_falls_back_to_v1(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            stock = ble.protocol.EQ_PRESETS["Spigen Default (stock)"]
+            original = ble.protocol.parse_frame(bytes.fromhex(
+                "fedcba00ff00380001223401dafd3c009001280002dc0018fc780002"
+                "f4016400960002e8039cff960002d007c800780002c4095e015000024c1d"
+                "2c01780002ef"
+            )).payload
+            value = bytearray(original[2:])
+            struct_offset = 3 + 6 * 7 + 2
+            value[struct_offset:struct_offset + 2] = (200).to_bytes(
+                2, "little", signed=True
+            )
+            mismatch_payload = bytes((0x22, len(value))) + bytes(value)
+            mismatch_reply = response_frame(
+                ble.protocol.OPCODE_CUSTOM, mismatch_payload, sequence=1
+            )
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                if value[8:11] == b"\xfe\x01\x22":
+                    dev._on_properties_changed(
+                        bluez.CHARACTERISTIC,
+                        {"Value": mismatch_reply},
+                        [],
+                        path=notify_path,
+                    )
+                elif value[8:11] == b"\x20\x3f\xff":
+                    dev._on_properties_changed(
+                        bluez.CHARACTERISTIC,
+                        {
+                            "Value": response_frame(
+                                ble.protocol.OPCODE_CUSTOM,
+                                b"",
+                                sequence=value[7],
+                            )
+                        },
+                        [],
+                        path=notify_path,
+                    )
+
+            self.bus.on_write = on_write
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.eq_apply(stock)
+            self.assertEqual(
+                writes,
+                [
+                    ble.protocol.encode_eq_v2(stock, -5.5, 1),
+                    ble.protocol.encode_eq_read_v2(2),
+                    ble.protocol.encode_eq_v1(stock, -5.5, 3),
+                ],
+            )
+            self.assertTrue(result.ok)
+            self.assertEqual(result.version, "v1")
+            self.assertEqual(result.status, 0)
+            self.assertFalse(result.readback_confirmed)
+            self.assertEqual(result.tried, ("v2", "v1"))
+            self.assertIn(
+                "eq: apply v2 read-back does not match (or failed)",
                 err.getvalue(),
             )
         finally:
@@ -2280,7 +2426,7 @@ class TestBleOpen(unittest.TestCase):
                         [],
                         path=notify_path,
                     )
-                else:
+                elif value[8:11] == b"\x20\x3f\xff":
                     dev._on_properties_changed(
                         bluez.CHARACTERISTIC,
                         {
@@ -2297,10 +2443,20 @@ class TestBleOpen(unittest.TestCase):
             self.bus.on_write = on_write
             with contextlib.redirect_stderr(io.StringIO()):
                 result = dev.eq_apply(stock)
-            self.assertEqual(len(writes), 2)
+            self.assertEqual(len(writes), 4)
+            self.assertEqual(
+                writes,
+                [
+                    ble.protocol.encode_eq_v2(stock, -5.5, 1),
+                    ble.protocol.encode_eq_read_v2(2),
+                    ble.protocol.encode_eq_read(3),
+                    ble.protocol.encode_eq_v1(stock, -5.5, 4),
+                ],
+            )
             self.assertTrue(result.ok)
             self.assertEqual(result.version, "v1")
             self.assertEqual(result.tried, ("v2", "v1"))
+            self.assertFalse(result.readback_confirmed)
         finally:
             dev.close()
 

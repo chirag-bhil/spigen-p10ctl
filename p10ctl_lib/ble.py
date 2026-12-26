@@ -823,7 +823,29 @@ class Device:
                     payload=payload,
                     tried=tuple(tried),
                 )
-            self._log(f"eq: apply {version} seq={sequence} no reply")
+            self._log(
+                f"eq: apply {version} seq={sequence} no reply — reading back"
+            )
+            readback = self.eq_read(wait)
+            if (
+                readback is not None
+                and readback.profile is not None
+                and protocol.eq_curve_matches(normalized, readback.profile)
+            ):
+                self._log(
+                    f"eq: apply {version} confirmed by read-back: "
+                    f"{readback.raw.hex()}"
+                )
+                return protocol.EqApplyResult(
+                    ok=True,
+                    version=version,
+                    status=None,
+                    master=master_db,
+                    payload=readback.raw,
+                    tried=tuple(tried),
+                    readback_confirmed=True,
+                )
+            self._log(f"eq: apply {version} read-back does not match (or failed)")
         self._log("eq: apply: no reply to v2 (0x22) or v1 (0x20) write")
         return protocol.EqApplyResult(
             ok=False,

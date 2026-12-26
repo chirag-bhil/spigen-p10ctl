@@ -99,11 +99,16 @@ def _eq_label(version: str) -> str:
     return "v2/0x22" if version == "v2" else "v1/0x20"
 
 
-def _format_eq_gains(gains) -> str:
+def _format_eq_gains(gains, frequencies=None) -> str:
+    freqs = protocol.EQ_FREQUENCIES if frequencies is None else frequencies
     return " ".join(
         f"{freq}={gain:+.2f}"
-        for freq, gain in zip(protocol.EQ_FREQUENCIES, gains)
+        for freq, gain in zip(freqs, gains)
     )
+
+
+def _format_eq_profile(profile) -> str:
+    return _format_eq_gains(profile.gains, profile.frequencies)
 
 
 def _print_eq_list() -> None:
@@ -138,7 +143,12 @@ def _apply_eq(device, gains, prefix: str) -> int:
         )
     else:
         label = _eq_label(result.version)
-        if result.ok:
+        if result.ok and result.readback_confirmed:
+            print(
+                f"{prefix} via {label} confirmed (read-back matches, "
+                f"master {result.master:+.2f} dB)"
+            )
+        elif result.ok:
             print(
                 f"{prefix} via {label} confirmed "
                 f"(status 0, master {result.master:+.2f} dB)"
@@ -158,7 +168,7 @@ def _apply_eq(device, gains, prefix: str) -> int:
         )
     else:
         print(
-            f"EQ read-back: {_format_eq_gains(readback.profile.gains)} "
+            f"EQ read-back: {_format_eq_profile(readback.profile)} "
             f"({_eq_label(readback.version)})"
         )
     return 0 if result.ok else 1
@@ -243,7 +253,7 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
                     )
                     return 1
                 print(
-                    f"EQ: {_format_eq_gains(result.profile.gains)} "
+                    f"EQ: {_format_eq_profile(result.profile)} "
                     f"(reported by device, {label})"
                 )
                 return 0
