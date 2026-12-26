@@ -636,6 +636,7 @@ class Device:
         try:
             protocol.validate_write_frame(packet)
         except protocol.FrameRefused as error:
+            self._log(f"write: refused {packet.hex()}: {error}")
             raise BleError(f"refusing to write: {error}") from error
         if self.write_path is None:
             raise BleError("refusing to write: no RCSP write characteristic")
@@ -752,8 +753,8 @@ class Device:
         updated[7] = sequence & 0xFF
         return bytes(updated)
 
-    def anc(self, profile: str) -> bytes:
-        packet = protocol.encode_anc(profile, self._next_sequence())
+    def anc(self, profile: str, level: int | None = None) -> bytes:
+        packet = protocol.encode_anc(profile, self._next_sequence(), level)
         self._write(packet)
         return packet
 

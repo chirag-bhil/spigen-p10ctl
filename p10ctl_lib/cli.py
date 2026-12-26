@@ -38,6 +38,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     anc_parser = subparsers.add_parser("anc", help="set the active ANC profile")
     anc_parser.add_argument("profile", choices=ANC_CHOICES)
+    anc_parser.add_argument(
+        "--level",
+        metavar="N",
+        type=int,
+        choices=protocol.ANC_LEVELS,
+        help="ANC level 0..4 (default: profile default)",
+    )
 
     subparsers.add_parser("battery", help="print the battery level")
 
@@ -72,7 +79,11 @@ def _describe_anc(reading) -> str:
         return "unknown (no ANC read reply)"
     name = protocol.anc_profile_name(reading)
     if name is not None:
-        return name
+        try:
+            _mode, _scene, level = reading
+        except (TypeError, ValueError):
+            return "unknown (no ANC read reply)"
+        return f"{name} (level {level})"
     raw = " ".join(f"{b:02x}" for b in reading)
     return f"unknown (raw {raw})"
 
@@ -107,10 +118,15 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
             return 0
 
         if args.command == "anc":
-            device.anc(args.profile)
+            if args.level is None:
+                device.anc(args.profile)
+                label = args.profile
+            else:
+                device.anc(args.profile, args.level)
+                label = f"{args.profile} level {args.level}"
             reading = device.anc_read()
             print(
-                f"ANC profile set to {args.profile} "
+                f"ANC profile set to {label} "
                 f"(device reports: {_describe_anc(reading)})"
             )
             return 0

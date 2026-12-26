@@ -1891,6 +1891,56 @@ class TestBleOpen(unittest.TestCase):
             dev.close()
 
 
+    def test_anc_with_level_writes_golden_frame(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            dev._sequence = 1
+            packet = dev.anc("deep", 3)
+            expected = bytes.fromhex("FEDCBAC0FF0006021703010103EF")
+            self.assertEqual(packet, expected)
+            self.assertTrue(ble.protocol.is_allowed_frame(packet))
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][3], expected)
+        finally:
+            dev.close()
+
+    def test_refused_anc_level_logs_and_writes_nothing(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            self.bus.calls.clear()
+            packet = ble.protocol.pack_rcsp(
+                0xFF, bytes.fromhex("1703010105"), 2
+            )
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(ble.BleError):
+                    dev._write(packet)
+            report = err.getvalue()
+            self.assertIn("write: refused", report)
+            self.assertIn(packet.hex(), report)
+            self.assertEqual(
+                self.bus.find(
+                    bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+                ),
+                [],
+            )
+        finally:
+            dev.close()
+
     def test_anc_read_writes_golden_request_and_parses_reply(self):
         notify_path = f"{A2DP}/service0001/char0001"
         self._add(

@@ -33,6 +33,46 @@ class TestAnc(unittest.TestCase):
                     protocol.encode_anc(profile, 2), bytes.fromhex(expected)
                 )
 
+    def test_encode_profiles_with_levels(self):
+        cases = [
+            ("deep", 3, "FEDCBAC0FF0006021703010103EF"),
+            ("deep", 0, "FEDCBAC0FF0006021703010100EF"),
+            ("adaptive", 4, "FEDCBAC0FF0006021703010504EF"),
+            ("commuting", 1, "FEDCBAC0FF0006021703010201EF"),
+            ("antiwind", 2, "FEDCBAC0FF0006021703010402EF"),
+            ("transparency", 0, "FEDCBAC0FF0006021703030100EF"),
+            ("transparency", 3, "FEDCBAC0FF0006021703030103EF"),
+            ("off", 1, "FEDCBAC0FF0006021703020001EF"),
+        ]
+        for profile, level, expected in cases:
+            with self.subTest(profile=profile, level=level):
+                self.assertEqual(
+                    protocol.encode_anc(profile, 2, level),
+                    bytes.fromhex(expected),
+                )
+
+    def test_anc_id_bytes_explicit_level_skips_quirk(self):
+        self.assertEqual(protocol.anc_id_bytes("transparency", 0), (3, 1, 0))
+        self.assertEqual(protocol.anc_id_bytes("transparency"), (3, 1, 4))
+        self.assertEqual(protocol.anc_id_bytes("deep", 4), (1, 1, 4))
+
+    def test_anc_id_bytes_rejects_invalid_levels(self):
+        for level in (5, -1, 255, True, "2"):
+            with self.subTest(level=level):
+                with self.assertRaises(ValueError):
+                    protocol.anc_id_bytes("deep", level)
+        with self.assertRaises(ValueError):
+            protocol.encode_anc("deep", 1, 5)
+
+    def test_anc_level_constants(self):
+        self.assertEqual(protocol.ANC_LEVEL_MIN, 0)
+        self.assertEqual(protocol.ANC_LEVEL_MAX, 4)
+        self.assertEqual(protocol.ANC_LEVELS, (0, 1, 2, 3, 4))
+        self.assertEqual(
+            protocol.ANC_SCENES,
+            frozenset(((1, 1), (1, 5), (1, 2), (1, 4), (3, 1), (2, 0))),
+        )
+
     def test_unknown_profile(self):
         with self.assertRaises(ValueError):
             protocol.encode_anc("nope")
@@ -77,6 +117,38 @@ class TestAncRead(unittest.TestCase):
                 self.assertEqual(protocol.anc_profile_name(ids), name)
                 self.assertEqual(protocol.anc_profile_name(list(ids)), name)
         self.assertIsNone(protocol.anc_profile_name((9, 9, 9)))
+
+    def test_profile_name_ignores_level(self):
+        self.assertEqual(protocol.anc_profile_name((1, 1, 3)), "deep")
+        self.assertEqual(protocol.anc_profile_name((1, 2, 3)), "commuting")
+        self.assertEqual(protocol.anc_profile_name([1, 4, 2]), "antiwind")
+        for ids in ((3, 1, 0), (3, 2, 0), (3, 1, 4)):
+            with self.subTest(ids=ids):
+                self.assertEqual(protocol.anc_profile_name(ids), "transparency")
+        self.assertIsNone(protocol.anc_profile_name((9, 9, 9)))
+        for junk in (None, 123, "abcdef", object()):
+            with self.subTest(junk=junk):
+                self.assertIsNone(protocol.anc_profile_name(junk))
+
+    def test_scene_name_pairs(self):
+        cases = {
+            (1, 1): "deep",
+            (1, 5): "adaptive",
+            (1, 2): "commuting",
+            (1, 4): "antiwind",
+            (3, 1): "transparency",
+            (3, 2): "transparency",
+            (2, 0): "off",
+        }
+        for (mode, scene), name in cases.items():
+            with self.subTest(pair=(mode, scene)):
+                self.assertEqual(protocol.anc_scene_name(mode, scene), name)
+                self.assertEqual(protocol.anc_scene_name((mode, scene)), name)
+                self.assertEqual(protocol.anc_scene_name([mode, scene]), name)
+        self.assertIsNone(protocol.anc_scene_name(9, 9))
+        for junk in (None, "xx", (1,), [1, 2, 3], ({}, 1), (True, 1)):
+            with self.subTest(junk=junk):
+                self.assertIsNone(protocol.anc_scene_name(junk))
 
     def test_parse_anc_read_rejections(self):
         cases = [
@@ -416,6 +488,69 @@ class TestValidateWriteFrame(unittest.TestCase):
                 if frame != protocol.pack_rcsp(0x06, b"\x02", 0):
                     self.assertIn("0x06", str(ctx.exception))
 
+    def test_anc_levels_allowed_for_every_scene(self):
+        for profile, (mode, scene, _default) in protocol.ANC_PROFILES.items():
+            for level in protocol.ANC_LEVELS:
+                frame = protocol.pack_rcsp(
+                    0xFF,
+                    bytes((0x17, 0x03, mode, scene, level)),
+                    1,
+                )
+                with self.subTest(profile=profile, level=level):
+                    protocol.validate_write_frame(frame)
+                    self.assertTrue(protocol.is_allowed_frame(frame))
+
+    def test_anc_unknown_pair_refused(self):
+        cases = [
+            ("1703090900", "09 09"),
+            ("1703010900", "01 09"),
+            ("1703000000", "00 00"),
+            ("1703020100", "02 01"),
+        ]
+        for payload_hex, pair_hex in cases:
+            frame = protocol.pack_rcsp(
+                0xFF, bytes.fromhex(payload_hex), 1
+            )
+            with self.subTest(payload=payload_hex):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
+                    protocol.validate_write_frame(frame)
+                message = str(ctx.exception)
+                self.assertIn("pair", message)
+                self.assertIn("six documented ANC scenes", message)
+                self.assertIn(pair_hex, message)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_anc_level_out_of_range_refused(self):
+        payloads = [
+            bytes.fromhex("1703010105"),
+            bytes.fromhex("17030101FF"),
+            bytes.fromhex("1703030105"),
+        ]
+        for payload in payloads:
+            frame = protocol.pack_rcsp(0xFF, payload, 1)
+            with self.subTest(payload=payload.hex()):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
+                    protocol.validate_write_frame(frame)
+                message = str(ctx.exception)
+                self.assertIn("ANC level", message)
+                self.assertIn(f" {payload[4]} ", message)
+                self.assertIn("0..4", message)
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
+    def test_anc_wrong_length_or_subtype_refused(self):
+        payloads = [
+            bytes.fromhex("17030101"),
+            bytes.fromhex("170301010000"),
+            bytes.fromhex("1704010102"),
+        ]
+        for payload in payloads:
+            frame = protocol.pack_rcsp(0xFF, payload, 1)
+            with self.subTest(payload=payload.hex()):
+                with self.assertRaises(protocol.FrameRefused) as ctx:
+                    protocol.validate_write_frame(frame)
+                self.assertIn("not a documented ANC frame", str(ctx.exception))
+                self.assertFalse(protocol.is_allowed_frame(frame))
+
     def test_allowed_remap_shapes(self):
         for key in protocol.REMAP_KEYS:
             for action in protocol.REMAP_ACTIONS:
@@ -480,7 +615,6 @@ class TestValidateWriteFrame(unittest.TestCase):
             (0xC0, b"\x04\x02\x03\x04\x05"),
             (0xC0, b"\x04\x02\x03\x01\x80"),
             (0xC0, b"\x04\x02\x03\x01\x05\x00"),
-            (0xFF, b"\x17\x03\x01\x01\x03"),
             (0xFF, b"\x17\x03\x03\x02\x00"),
             (0xFF, b"\x17\x03\x01\x01"),
         ]

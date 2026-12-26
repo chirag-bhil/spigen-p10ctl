@@ -61,6 +61,7 @@ From a checkout:
 
 # switch ANC profile: deep | adaptive | commuting | antiwind | transparency | off
 ./p10ctl anc deep
+./p10ctl anc deep --level 3  # ANC level 0..4
 
 # print the battery level
 ./p10ctl battery
@@ -96,8 +97,9 @@ characteristic MTU (`notify: MTU <path> = <value>`), and the hex of every notifi
 every GATT characteristic `Value` notification from any path plus `Connected` /
 `ServicesResolved` device property changes, then a final notification count.
 
-ANC is read back through the Custom `0xFF` read command; `status` shows the active profile (or
-unknown if no reply), and `anc` / `gaming` print a "device reports: …" line after setting.
+ANC is read back through the Custom `0xFF` read command; `status` shows the active profile and
+level (e.g. `ANC:      deep (level 2)`, or unknown if no reply), and `anc` / `gaming` print a
+"device reports: …" line after setting.
 Battery level, charging state and gaming mode come from the device's `0xC1` GetAdvInfo
 response; `status` adds `(charging)` when the battery reports it is charging. Run as your normal
 user, not with `sudo`.

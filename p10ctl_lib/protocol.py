@@ -29,11 +29,18 @@ ANC_PROFILES = {
     "off": (2, 0, 0),
 }
 
-ANC_READ_NAMES = {
-    ids: name for name, ids in ANC_PROFILES.items()
+ANC_LEVEL_MIN = 0
+ANC_LEVEL_MAX = 4
+ANC_LEVELS = tuple(range(ANC_LEVEL_MIN, ANC_LEVEL_MAX + 1))
+ANC_SCENES = frozenset(
+    (mode, scene) for mode, scene, _level in ANC_PROFILES.values()
+)
+
+ANC_SCENE_NAMES = {
+    (mode, scene): name
+    for name, (mode, scene, _level) in ANC_PROFILES.items()
 }
-ANC_READ_NAMES[(3, 2, 0)] = "transparency"
-ANC_READ_NAMES[(3, 1, 0)] = "transparency"
+ANC_SCENE_NAMES[(3, 2)] = "transparency"
 
 ALLOWED_FLAGS = (0xC0, 0x80)
 REMAP_KEYS = frozenset((3, 5, 7))
@@ -124,17 +131,30 @@ def apply_anc_quirk(b1: int, b2: int, b3: int) -> tuple[int, int, int]:
     return (b1, b2, b3)
 
 
-def anc_id_bytes(profile: str) -> tuple[int, int, int]:
+def anc_id_bytes(profile: str, level: int | None = None) -> tuple[int, int, int]:
     try:
         b1, b2, b3 = ANC_PROFILES[profile.lower()]
     except KeyError:
         valid = ", ".join(ANC_PROFILES)
         raise ValueError(f"unknown ANC profile {profile!r} (valid profiles: {valid})") from None
-    return apply_anc_quirk(b1, b2, b3)
+    if level is None:
+        return apply_anc_quirk(b1, b2, b3)
+    if (
+        isinstance(level, bool)
+        or not isinstance(level, int)
+        or not ANC_LEVEL_MIN <= level <= ANC_LEVEL_MAX
+    ):
+        raise ValueError(
+            f"invalid ANC level {level!r}: must be an integer from "
+            f"{ANC_LEVEL_MIN} to {ANC_LEVEL_MAX} (0..4)"
+        )
+    return (b1, b2, level)
 
 
-def encode_anc(profile: str, sequence: int = 1) -> bytes:
-    b1, b2, b3 = anc_id_bytes(profile)
+def encode_anc(
+    profile: str, sequence: int = 1, level: int | None = None
+) -> bytes:
+    b1, b2, b3 = anc_id_bytes(profile, level)
     payload = bytes((0x17, 0x03, b1, b2, b3))
     return pack_rcsp(OPCODE_CUSTOM, payload, sequence)
 
@@ -143,11 +163,26 @@ def encode_anc_read(sequence: int = 1) -> bytes:
     return pack_rcsp(OPCODE_CUSTOM, ANC_READ_PAYLOAD, sequence)
 
 
+def anc_scene_name(mode, scene=None) -> str | None:
+    if scene is None:
+        if not isinstance(mode, (tuple, list)) or len(mode) != 2:
+            return None
+        mode, scene = mode
+    if isinstance(mode, bool) or isinstance(scene, bool):
+        return None
+    if not isinstance(mode, int) or not isinstance(scene, int):
+        return None
+    return ANC_SCENE_NAMES.get((mode, scene))
+
+
 def anc_profile_name(ids) -> str | None:
     try:
-        return ANC_READ_NAMES.get(tuple(ids))
+        values = tuple(ids)
     except TypeError:
         return None
+    if len(values) < 2:
+        return None
+    return anc_scene_name(values[0], values[1])
 
 
 def encode_gaming(enabled: bool, sequence: int = 1) -> bytes:
@@ -231,15 +266,22 @@ def validate_write_frame(frame) -> None:
             raise FrameRefused("opcode 0xFF EQ frames are not exposed by this tool")
         if payload == ANC_READ_PAYLOAD:
             return
-        allowed_anc = frozenset(ANC_PROFILES.values())
-        if (
-            len(payload) != 5
-            or payload[0] != 0x17
-            or payload[1] != 0x03
-            or tuple(payload[2:5]) not in allowed_anc
-        ):
+        if len(payload) != 5 or payload[0] != 0x17 or payload[1] != 0x03:
             raise FrameRefused(
                 f"opcode 0xFF payload {payload.hex()} is not a documented ANC frame"
+            )
+        pair = (payload[2], payload[3])
+        if pair not in ANC_SCENES:
+            raise FrameRefused(
+                f"opcode 0xFF ANC (mode, scene) pair "
+                f"{payload[2]:02x} {payload[3]:02x} is not one of the six "
+                "documented ANC scenes"
+            )
+        level = payload[4]
+        if level not in ANC_LEVELS:
+            raise FrameRefused(
+                f"opcode 0xFF ANC level {level} (0x{level:02x}) is out of "
+                "range (0..4)"
             )
     elif opcode == OPCODE_SYSTEM_OPERATION:
         raise FrameRefused(

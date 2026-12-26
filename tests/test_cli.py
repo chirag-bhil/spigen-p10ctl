@@ -33,8 +33,11 @@ class FakeDevice:
         self.closed = True
         self.calls.append(("close",))
 
-    def anc(self, profile):
-        self.calls.append(("anc", profile))
+    def anc(self, profile, level=None):
+        if level is None:
+            self.calls.append(("anc", profile))
+        else:
+            self.calls.append(("anc", profile, level))
 
     def anc_read(self, timeout=None):
         self.calls.append(("anc_read",))
@@ -93,6 +96,17 @@ class TestCli(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIn("SECONDS", result.stdout)
 
+    def test_anc_help_subprocess(self):
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "anc", "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--level", result.stdout)
+        self.assertIn("0..4", result.stdout)
+
     def test_listen_dispatch_sets_mode_and_debug(self):
         device = FakeDevice()
         code, _out, _err = run_main(["listen", "5"], device)
@@ -126,6 +140,41 @@ class TestCli(unittest.TestCase):
         self.assertIn(("anc", "deep"), device.calls)
         self.assertTrue(device.closed)
         self.assertIn("deep", out)
+
+    def test_anc_with_level_dispatch_and_output(self):
+        device = FakeDevice()
+        device.anc_reading = (1, 1, 3)
+        code, out, _err = run_main(["anc", "deep", "--level", "3"], device)
+        self.assertEqual(code, 0)
+        self.assertIn(("anc", "deep", 3), device.calls)
+        self.assertNotIn(("anc", "deep"), device.calls)
+        self.assertTrue(device.closed)
+        self.assertIn(
+            "ANC profile set to deep level 3 "
+            "(device reports: deep (level 3))",
+            out,
+        )
+
+    def test_anc_without_level_keeps_one_arg_call_and_reports_level(self):
+        device = FakeDevice()
+        device.anc_reading = (1, 1, 2)
+        code, out, _err = run_main(["anc", "deep"], device)
+        self.assertEqual(code, 0)
+        self.assertIn(("anc", "deep"), device.calls)
+        self.assertTrue(device.closed)
+        self.assertIn(
+            "ANC profile set to deep (device reports: deep (level 2))",
+            out,
+        )
+
+    def test_anc_level_out_of_range_rejected_by_argparse(self):
+        for value in ("5", "-1", "x"):
+            with self.subTest(value=value):
+                device = FakeDevice()
+                with self.assertRaises(SystemExit) as raised:
+                    run_main(["anc", "deep", "--level", value], device)
+                self.assertEqual(raised.exception.code, 2)
+                self.assertEqual(device.calls, [])
 
     def test_gaming_on(self):
         device = FakeDevice()
@@ -179,15 +228,22 @@ class TestCli(unittest.TestCase):
         device.anc_reading = (1, 1, 2)
         code, out, _err = run_main(["status"], device)
         self.assertEqual(code, 0)
-        self.assertIn("ANC:      deep", out)
+        self.assertIn("ANC:      deep (level 2)", out)
         self.assertIn(("anc_read",), device.calls)
 
-    def test_status_prints_unknown_raw_anc(self):
+    def test_status_prints_anc_name_with_nondefault_level(self):
         device = FakeDevice()
         device.anc_reading = (1, 2, 3)
         code, out, _err = run_main(["status"], device)
         self.assertEqual(code, 0)
-        self.assertIn("ANC:      unknown (raw 01 02 03)", out)
+        self.assertIn("ANC:      commuting (level 3)", out)
+
+    def test_status_prints_unknown_raw_anc(self):
+        device = FakeDevice()
+        device.anc_reading = (9, 9, 9)
+        code, out, _err = run_main(["status"], device)
+        self.assertEqual(code, 0)
+        self.assertIn("ANC:      unknown (raw 09 09 09)", out)
 
     def test_status_prints_unknown_no_anc_reply(self):
         device = FakeDevice()
@@ -201,7 +257,7 @@ class TestCli(unittest.TestCase):
         code, out, _err = run_main(["anc", "deep"], device)
         self.assertEqual(code, 0)
         self.assertIn(
-            "ANC profile set to deep (device reports: deep)", out
+            "ANC profile set to deep (device reports: deep (level 2))", out
         )
         self.assertIn(("anc", "deep"), device.calls)
         self.assertIn(("anc_read",), device.calls)
