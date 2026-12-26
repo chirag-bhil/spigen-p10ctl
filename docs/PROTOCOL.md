@@ -74,16 +74,18 @@ allowlist permits only that exact `0x03` payload. The `0x03` reply carries no ba
 battery comes only from TLV type 0 of the `0xC1` GetAdvInfo reply, and `battery()` collects
 every notification in the query window (it does not stop at the first `0x03` reply).
 
-ANC mode triples (mode, scene, level), with the transparency quirk `(3,1,0)` sent as `(3,2,0)`:
+ANC write frame is `17 03 [mode] [scene] [level]`: the third data byte is the level.
+Profile defaults (used when no level is given), with the transparency quirk
+`(3,1,0)` sent as `(3,2,0)`:
 
-| Profile | bytes |
-|---|---|
-| deep | 01 01 02 |
-| adaptive | 01 05 00 |
-| commuting | 01 02 00 |
-| antiwind | 01 04 00 |
-| transparency | 03 01 04 |
-| off | 02 00 00 |
+| Profile | mode | scene | default level | default bytes |
+|---|---|---|---|---|
+| deep | 01 | 01 | 02 | 01 01 02 |
+| adaptive | 01 | 05 | 00 | 01 05 00 |
+| commuting | 01 | 02 | 00 | 01 02 00 |
+| antiwind | 01 | 04 | 00 | 01 04 00 |
+| transparency | 03 | 01 | 04 | 03 01 04 |
+| off | 02 | 00 | 00 | 02 00 00 |
 
 ### ANC readback (Custom Read)
 
@@ -100,8 +102,50 @@ Depth118's `EncodeCustomRead` uses the Custom `0xFF` command with a READ payload
 - A readback of `03 02 00` maps to `transparency` (the device can report either the write
   value `03 01 04` or the quirk/alias form).
 
+### ANC level
+
+The level is the third data byte of the ANC write payload (`17 03 [mode] [scene] [level]`),
+and the readback carries `[mode][scene][level]` as its three data bytes. Hypothesis: there is
+one shared 0..4 scale across scenes (evidence: deep default 2, transparency default 4, the
+other scenes default 0). This is **not yet verified per scene on hardware**, so the allowlist
+bounds the level to 0..4 and refuses anything else. An explicit level is sent verbatim without
+the transparency quirk (`transparency --level 0` sends `03 01 00`). The level is named
+separately from the profile: `deep (level 2)`. There is no wildcard 0..255 level.
+
 Gaming mode readback is `0xC1` GetAdvInfo TLV type 5 (`2` = on, `1` = off), read after
 `gaming on|off`.
+
+### PROBE — ANC level discovery (hardware)
+
+For the maintainer on the Arch laptop, with the APP endpoint at address
+`84:AC:60:15:CF:BD`: for each scene, write levels 0..4, read back after every write, and
+record what the device reports and what the status line prints. Check the current state before
+and after:
+
+    ./p10ctl --address 84:AC:60:15:CF:BD status
+
+    for scene in deep adaptive commuting antiwind transparency off; do
+      for lvl in 0 1 2 3 4; do
+        echo "== $scene $lvl"
+        ./p10ctl --address 84:AC:60:15:CF:BD --timeout 3 --debug anc "$scene" --level "$lvl" 2>&1 \
+          | grep -E "write: path|write: refused|anc: read|ANC profile|p10ctl:"
+      done
+    done
+
+    ./p10ctl --address 84:AC:60:15:CF:BD status
+
+Each run reconnects, so a level the firmware ignores will simply read back unchanged.
+
+Send back:
+
+- the full output for every scene and level,
+- whether the command errored (and the error text),
+- the `anc: read reply mode/scene/level=(...)` value for each write,
+- anything the headphones or the vendor app visibly did (for example deep 0..4 changing
+  noise-cancelling strength, or the app showing a level).
+
+If any scene turns out to use levels outside 0..4, stop and report it — do **not** widen the
+allowlist. The 0..4 bound stays until the maintainer decides otherwise.
 
 ### RcspAuth note
 
@@ -134,7 +178,7 @@ Only the frames below. Anything else raises before a D-Bus call is made.
 | `0xC1` | exactly `FF FF FF FF` | GetAdvInfo read (all types: battery, name, key settings, work mode, language, …) |
 | `0xC0` | exactly `02 05 02` or `02 05 01` | SetAdvInfo gaming mode on / off |
 | `0xC0` | exactly `04 02 [key] [action] [function]` with key ∈ {3,5,7}, action ∈ {1,2,3,5}, function in 0..127 | button remapping (documented in the reference, not yet exposed by the CLI) |
-| `0xFF` | exactly `17 03 [m] [s] [l]` with `(m,s,l)` from the ANC table above | set ANC profile |
+| `0xFF` | `17 03 [m] [s] [l]` with `(m,s)` one of the six ANC scene pairs in the table above and `l` in 0..4 | set ANC profile |
 | `0xFF` | exactly `FE 01 17` | read the active ANC profile (read-only) |
 
 The `0x03` and `0x06` rows are narrow exceptions: `0x03` accepts exactly that one payload, and
