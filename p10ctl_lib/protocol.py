@@ -5,10 +5,14 @@ log + decompiled RCSP library) and the SurajPa05/Spigen-Audio-CTRL-Linux referen
 (MIT).
 """
 
+import math
+import re
+import struct
 from dataclasses import dataclass
 
 FRAME_START = b"\xfe\xdc\xba"
 FRAME_END = b"\xef"
+MAX_FRAME_BODY = 4096
 
 OPCODE_GET_TARGET_INFO = 0x03
 OPCODE_SET_ADV_INFO = 0xC0
@@ -19,6 +23,39 @@ OPCODE_CUSTOM = 0xFF
 AUTH_RESET_FRAME = bytes.fromhex("fedcbac00600020001ef")
 
 ANC_READ_PAYLOAD = bytes((0xFE, 0x01, 0x17))
+EQ_READ_PAYLOAD = bytes((0xFE, 0x01, 0x20))
+
+EQ_FREQUENCIES = (60, 220, 500, 1000, 2000, 2500, 5000, 7500, 12000, 16000)
+EQ_Q_VALUES = (0.4, 1.2, 1.5, 1.5, 1.2, 0.8, 1.2, 1.2, 1.2, 1.2)
+EQ_Q_CENTIS = tuple(round(q * 100) for q in EQ_Q_VALUES)
+EQ_BAND_COUNT = 10
+EQ_GAIN_MIN = -8.0
+EQ_GAIN_MAX = 8.0
+EQ_MODE_CUSTOM = 126
+EQ_SUBTYPE = 0x3F
+EQ_PAYLOAD_LENGTH = 65
+EQ_MAX_CENTIS = 800
+
+VENDOR_EQ_PRESETS = {
+    "Harman Audiophile Target": (4.0, 2.0, 0.0, 0.0, 1.0, 3.0, 4.0, 2.0, 1.0, 0.0),
+    "Default Flat": (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+    "Bass Boost": (6.0, 4.0, 2.0, 0.0, -1.0, -2.0, -1.0, 0.0, 2.0, 3.0),
+    "Pop": (-1.0, 1.0, 2.0, 3.0, 2.0, 0.0, 1.0, 2.0, 3.0, 2.0),
+    "Rock": (4.0, 2.0, -1.0, -2.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0),
+    "Classical": (3.0, 2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0, 2.0, 1.0),
+    "Vocal Enhance": (-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0),
+    "Gaming Footstep & Spatial": (2.0, 0.0, -2.0, 1.0, 3.0, 4.0, 4.0, 3.0, 2.0, 3.0),
+}
+COMMUNITY_EQ_PRESETS = {
+    "community-krishiii": (3.0, -2.0, 1.0, 2.0, 4.0, 4.0, 3.0, 2.0, 3.0, 2.0),
+    "community-perfect": (2.0, -4.0, 1.0, 6.0, 7.0, 2.0, 7.0, 2.0, 3.0, 1.0),
+    "community-daily": (-2.0, -3.0, 1.0, 3.0, 3.0, 2.0, 2.0, 1.0, 0.0, 0.0),
+    "community-highs": (4.0, -7.0, 1.0, 0.0, 2.0, 1.0, 4.0, 2.0, 2.0, 3.0),
+    "community-bass": (6.0, 4.0, 2.0, 0.0, -1.0, 0.0, 1.0, 0.0, 2.0, 1.0),
+    "community-vocal": (-2.0, -3.0, 1.0, 3.0, 2.0, 2.0, 2.0, 1.0, 0.0, 0.0),
+    "community-alt": (3.0, -1.0, -3.0, -1.0, 2.0, 3.0, 2.0, 2.0, 2.0, 1.0),
+}
+EQ_PRESETS = {**VENDOR_EQ_PRESETS, **COMMUNITY_EQ_PRESETS}
 
 ANC_PROFILES = {
     "deep": (1, 1, 2),
@@ -77,6 +114,15 @@ class AdvInfo:
 HardwareInfo = AdvInfo
 
 
+@dataclass
+class EqProfile:
+    gains: tuple[float, ...]
+    frequencies: tuple[int, ...] = EQ_FREQUENCIES
+    q_values: tuple[float, ...] = EQ_Q_VALUES
+    mode: int = EQ_MODE_CUSTOM
+    master_gain: float = 0.0
+
+
 def pack_rcsp(opcode: int, payload: bytes, sequence: int = 1, has_response: bool = True) -> bytes:
     body = bytes((sequence & 0xFF,)) + payload
     flag = 0xC0 if has_response else 0x80
@@ -123,6 +169,159 @@ def parse_frame(data) -> Frame | None:
         sequence=body[1],
         payload=body[2:],
     )
+
+
+class FrameStream:
+    """Reassemble RCSP frames split across or coalesced into notifications."""
+
+    def __init__(self) -> None:
+        self._buffer = bytearray()
+
+    def reset(self) -> None:
+        self._buffer.clear()
+
+    def feed(self, data) -> list[bytes]:
+        if not isinstance(data, (bytes, bytearray)):
+            return []
+        self._buffer.extend(data)
+        frames: list[bytes] = []
+        while True:
+            start = self._buffer.find(FRAME_START)
+            if start < 0:
+                if len(self._buffer) > 2:
+                    del self._buffer[:-2]
+                break
+            if start > 0:
+                del self._buffer[:start]
+            if len(self._buffer) < 7:
+                break
+            length = int.from_bytes(self._buffer[5:7], "big")
+            total = 8 + length
+            if length > MAX_FRAME_BODY:
+                del self._buffer[:3]
+                continue
+            if len(self._buffer) < total:
+                break
+            if self._buffer[total - 1] != 0xEF:
+                del self._buffer[:3]
+                continue
+            frames.append(bytes(self._buffer[:total]))
+            del self._buffer[:total]
+        return frames
+
+
+def _eq_slug(name: str) -> str:
+    return re.sub(r"[\s_]+", "-", name.strip().lower())
+
+
+def normalize_eq_gains(gains) -> tuple[float, ...]:
+    if isinstance(gains, (str, bytes, bytearray)):
+        raise ValueError("EQ gains must be a sequence of 10 numbers, not a string")
+    try:
+        values = tuple(gains)
+    except TypeError:
+        raise ValueError(
+            "EQ gains must be a sequence of exactly 10 numbers"
+        ) from None
+    if len(values) != EQ_BAND_COUNT:
+        raise ValueError(
+            f"EQ gains must contain exactly {EQ_BAND_COUNT} values "
+            f"(got {len(values)})"
+        )
+    normalized = []
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(
+                f"EQ gains must be numbers (got {value!r})"
+            )
+        try:
+            finite = math.isfinite(value)
+        except OverflowError:
+            finite = False
+        if not finite:
+            raise ValueError(f"EQ gains must be finite (got {value!r})")
+        clamped = max(EQ_GAIN_MIN, min(EQ_GAIN_MAX, float(value)))
+        normalized.append(round(clamped, 2))
+    return tuple(normalized)
+
+
+def resolve_eq_preset(name) -> tuple[str, tuple[float, ...]]:
+    if not isinstance(name, str):
+        name = str(name)
+    if name in EQ_PRESETS:
+        canonical = name
+    else:
+        lowered = name.lower()
+        canonical = next(
+            (key for key in EQ_PRESETS if key.lower() == lowered),
+            None,
+        )
+        if canonical is None:
+            slug = _eq_slug(name)
+            canonical = next(
+                (key for key in EQ_PRESETS if _eq_slug(key) == slug),
+                None,
+            )
+    if canonical is None:
+        available = ", ".join(sorted(EQ_PRESETS))
+        raise ValueError(
+            f"unknown preset {name!r} for the EQ (available presets: {available})"
+        )
+    return canonical, EQ_PRESETS[canonical]
+
+
+def encode_eq(gains, sequence: int = 1) -> bytes:
+    normalized = normalize_eq_gains(gains)
+    payload = bytearray((0x20, EQ_SUBTYPE, EQ_MODE_CUSTOM))
+    payload.extend(struct.pack("<h", 0))
+    for i, gain in enumerate(normalized):
+        payload.extend(
+            struct.pack(
+                "<Hhh",
+                EQ_FREQUENCIES[i],
+                round(gain * 100),
+                EQ_Q_CENTIS[i],
+            )
+        )
+    return pack_rcsp(OPCODE_CUSTOM, bytes(payload), sequence)
+
+
+def encode_eq_read(sequence: int = 1) -> bytes:
+    return pack_rcsp(OPCODE_CUSTOM, EQ_READ_PAYLOAD, sequence)
+
+
+def validate_eq_payload(payload) -> None:
+    if len(payload) != EQ_PAYLOAD_LENGTH:
+        raise FrameRefused(
+            f"EQ payload must be {EQ_PAYLOAD_LENGTH} bytes (got {len(payload)})"
+        )
+    if payload[0] != 0x20 or payload[1] != EQ_SUBTYPE:
+        raise FrameRefused(
+            "EQ payload must start with 20 3F (not a 20 3F EQ payload)"
+        )
+    if payload[2] != EQ_MODE_CUSTOM:
+        raise FrameRefused(
+            f"EQ mode must be {EQ_MODE_CUSTOM} (got {payload[2]})"
+        )
+    if payload[3:5] != b"\x00\x00":
+        raise FrameRefused("EQ master gain must stay 0 (00 00)")
+    for i in range(EQ_BAND_COUNT):
+        offset = 5 + i * 6
+        frequency, gain, q = struct.unpack_from("<Hhh", payload, offset)
+        if frequency != EQ_FREQUENCIES[i]:
+            raise FrameRefused(
+                f"EQ band {i} frequency {frequency} does not match the fixed "
+                f"table ({EQ_FREQUENCIES[i]} Hz)"
+            )
+        if abs(gain) > EQ_MAX_CENTIS:
+            raise FrameRefused(
+                f"EQ band {i} gain {gain / 100:.2f} dB is out of range (±8 dB)"
+            )
+        if q != EQ_Q_CENTIS[i]:
+            raise FrameRefused(
+                f"EQ band {i} Q {q / 100:.2f} does not match the fixed table "
+                f"({EQ_Q_VALUES[i]})"
+            )
 
 
 def apply_anc_quirk(b1: int, b2: int, b3: int) -> tuple[int, int, int]:
@@ -263,8 +462,9 @@ def validate_write_frame(frame) -> None:
                 "headphones off)"
             )
         if payload[:1] == b"\x20":
-            raise FrameRefused("opcode 0xFF EQ frames are not exposed by this tool")
-        if payload == ANC_READ_PAYLOAD:
+            validate_eq_payload(payload)
+            return
+        if payload in (ANC_READ_PAYLOAD, EQ_READ_PAYLOAD):
             return
         if len(payload) != 5 or payload[0] != 0x17 or payload[1] != 0x03:
             raise FrameRefused(
@@ -396,6 +596,35 @@ def parse_custom_reply(data) -> tuple[int, bytes] | None:
     if len(payload) < 2 or len(payload) != payload[1] + 2:
         return None
     return (payload[0], payload[2:2 + payload[1]])
+
+
+def parse_eq_read(data) -> EqProfile | None:
+    """Parse a 10-band EQ read reply into EqProfile; None if not one."""
+    reply = parse_custom_reply(data)
+    if reply is None or reply[0] != 0x20:
+        return None
+    value = reply[1]
+    if len(value) != 3 + 6 * EQ_BAND_COUNT:
+        return None
+    mode = value[0]
+    master_gain = round(struct.unpack_from("<h", value, 1)[0] / 100, 2)
+    gains = []
+    frequencies = []
+    q_values = []
+    for i in range(EQ_BAND_COUNT):
+        frequency, gain_raw, q_raw = struct.unpack_from(
+            "<HhH", value, 3 + i * 6
+        )
+        frequencies.append(frequency)
+        gains.append(round(gain_raw / 100, 2))
+        q_values.append(round(q_raw / 100, 2))
+    return EqProfile(
+        gains=tuple(gains),
+        frequencies=tuple(frequencies),
+        q_values=tuple(q_values),
+        mode=mode,
+        master_gain=master_gain,
+    )
 
 
 def parse_anc_read(data) -> tuple[int, int, int] | None:

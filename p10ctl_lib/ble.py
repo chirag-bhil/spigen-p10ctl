@@ -73,6 +73,8 @@ class Device:
         self.write_path = None
         self.notify_path = None
         self.battery_path = None
+        self.notify_mtu: int | None = None
+        self._frame_stream = protocol.FrameStream()
         self.write_flags: tuple[str, ...] = ()
         self._write_lock = threading.Lock()
         self._last_write_at: float | None = None
@@ -471,6 +473,7 @@ class Device:
         except (TypeError, ValueError) as error:
             self._debug(f"notify: MTU {self.notify_path} = unknown ({error})")
             return
+        self.notify_mtu = value
         if value <= 23:
             self._debug(
                 f"notify: MTU {self.notify_path} = {value} "
@@ -579,17 +582,19 @@ class Device:
             self._probe_replies.append(bytes(data))
         if self.listen_mode:
             self._notification_count += 1
+        if self.notify_path is not None and path != self.notify_path:
+            return
+        for frame in self._frame_stream.feed(data):
+            self._dispatch_frame(frame)
+
+    def _dispatch_frame(self, data: bytes) -> None:
         if self._collected is not None:
-            if self.notify_path is not None and path != self.notify_path:
-                return
             matcher, _ = self._pending
             value = matcher(data)
             if value is not None:
                 self._collected.append(value)
             return
         if self._pending is None:
-            return
-        if self.notify_path is not None and path != self.notify_path:
             return
         matcher, _ = self._pending
         value = matcher(data)
@@ -656,6 +661,11 @@ class Device:
                     raise BleError(
                         "refusing to write: RCSP write characteristic is not writable"
                     )
+                if self.notify_mtu is not None and len(packet) > self.notify_mtu - 3:
+                    raise BleError(
+                        f"refusing to write: frame is {len(packet)} bytes but the MTU is "
+                        f"{self.notify_mtu} ({self.notify_mtu - 3} bytes usable) — no chunking implemented"
+                    )
                 write_type = "command" if "write-without-response" in flags else "request"
                 self._debug(
                     f"write: path={self.write_path} type={write_type} hex={packet.hex()}"
@@ -687,6 +697,7 @@ class Device:
         current_packet = packet
         current_follow_up = follow_up
         for attempt in range(1, attempts + 1):
+            self._frame_stream.reset()
             collected = [] if collect_all else None
             self._pending = (matcher, None)
             if collect_all:
@@ -767,6 +778,27 @@ class Device:
         )
         self._log(f"anc: read reply mode/scene/level={reading!r}")
         return reading
+
+    def eq_read(self, timeout: float | None = None) -> protocol.EqProfile | None:
+        def matcher(data: bytes):
+            return protocol.parse_eq_read(data)
+
+        profile = self._query(
+            protocol.encode_eq_read(self._next_sequence()), matcher, timeout
+        )
+        if profile is None:
+            self._log("eq: read probe FE 01 20 got no reply (not supported)")
+        else:
+            self._log(
+                f"eq: read reply mode={profile.mode} "
+                f"master={profile.master_gain} gains={profile.gains}"
+            )
+        return profile
+
+    def eq_set(self, gains) -> bytes:
+        packet = protocol.encode_eq(gains, self._next_sequence())
+        self._write(packet)
+        return packet
 
     def gaming(self, enabled: bool) -> bytes:
         packet = protocol.encode_gaming(enabled, self._next_sequence())
@@ -899,6 +931,8 @@ class Device:
     def close(self) -> None:
         self._probe_replies = []
         self._probe_active = False
+        self._frame_stream.reset()
+        self.notify_mtu = None
         self._notify_stop.set()
         thread = self._notify_thread
         self._notify_thread = None

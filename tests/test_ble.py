@@ -2056,6 +2056,243 @@ class TestBleOpen(unittest.TestCase):
         finally:
             dev_quiet.close()
 
+    def test_eq_read_writes_golden_request_and_parses_golden_reply(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            dev._sequence = 0x35
+            reply = bytes.fromhex(
+                "FEDCBA00FF00430036203F7EA2FE3C005E0132"
+                "00DC0006FF7800F4016AFF8C00E80300008C00"
+                "D00796008200C4092C0178008813C80082004C"
+                "1D6AFFB400E02E2C017800803EC8006400EF"
+            )
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply},
+                    [],
+                    path=notify_path,
+                )
+
+            self.bus.on_write = on_write
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.eq_read()
+            self.assertIsNotNone(result)
+            self.assertEqual(
+                result.gains,
+                (3.5, -2.5, -1.5, 0.0, 1.5, 3.0, 2.0, -1.5, 3.0, 2.0),
+            )
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(
+                writes[0], bytes.fromhex("FEDCBAC0FF000436FE0120EF")
+            )
+            self.assertTrue(ble.protocol.is_allowed_frame(writes[0]))
+            self.assertIn("eq: read reply", err.getvalue())
+        finally:
+            dev.close()
+
+    def test_eq_read_reassembles_split_reply(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            dev._sequence = 0x35
+            reply = bytes.fromhex(
+                "FEDCBA00FF00430036203F7EA2FE3C005E0132"
+                "00DC0006FF7800F4016AFF8C00E80300008C00"
+                "D00796008200C4092C0178008813C80082004C"
+                "1D6AFFB400E02E2C017800803EC8006400EF"
+            )
+            writes = []
+
+            def on_write(path, value, options):
+                writes.append(value)
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply[:20]},
+                    [],
+                    path=notify_path,
+                )
+                dev._on_properties_changed(
+                    bluez.CHARACTERISTIC,
+                    {"Value": reply[20:]},
+                    [],
+                    path=notify_path,
+                )
+
+            self.bus.on_write = on_write
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = dev.eq_read()
+            self.assertIsNotNone(result)
+            self.assertEqual(
+                result.gains,
+                (3.5, -2.5, -1.5, 0.0, 1.5, 3.0, 2.0, -1.5, 3.0, 2.0),
+            )
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(
+                writes[0], bytes.fromhex("FEDCBAC0FF000436FE0120EF")
+            )
+        finally:
+            dev.close()
+
+    def test_eq_read_no_reply_returns_none_and_logs_not_supported(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = dev.eq_read()
+            self.assertIsNone(result)
+            self.assertIn(
+                "eq: read probe FE 01 20 got no reply (not supported)",
+                err.getvalue(),
+            )
+        finally:
+            dev.close()
+
+    def test_eq_set_writes_golden_frame_next_sequence(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device()
+        dev.open()
+        try:
+            dev._sequence = 7
+            packet = dev.eq_set(ble.protocol.EQ_PRESETS["Rock"])
+            expected = ble.protocol.encode_eq(
+                ble.protocol.EQ_PRESETS["Rock"], 8
+            )
+            self.assertEqual(packet, expected)
+            self.assertEqual(len(packet), 74)
+            self.assertTrue(ble.protocol.is_allowed_frame(packet))
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][3], expected)
+        finally:
+            dev.close()
+
+    def test_eq_set_refuses_when_frame_exceeds_mtu(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.objects[notify_path][bluez.CHARACTERISTIC]["MTU"] = 23
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            self.assertEqual(dev.notify_mtu, 23)
+            with self.assertRaises(ble.BleError) as raised:
+                dev.eq_set(ble.protocol.EQ_PRESETS["Rock"])
+            self.assertIn("MTU is 23", str(raised.exception))
+            self.assertIn("74", str(raised.exception))
+            self.assertEqual(
+                self.bus.find(
+                    bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+                ),
+                [],
+            )
+        finally:
+            dev.close()
+
+        self.objects = tree(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+            characteristic(A2DP, 1, AE02, ["notify"]),
+        )
+        self.objects[notify_path][bluez.CHARACTERISTIC]["MTU"] = 247
+        self.bus = FakeBus(self.objects)
+        _state["bus"] = self.bus
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            self.assertEqual(dev.notify_mtu, 247)
+            with contextlib.redirect_stderr(io.StringIO()):
+                packet = dev.eq_set(ble.protocol.EQ_PRESETS["Rock"])
+            calls = self.bus.find(
+                bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][3], packet)
+        finally:
+            dev.close()
+
+    def test_refused_eq_frame_logs_and_writes_nothing(self):
+        self._add(
+            device(A2DP),
+            characteristic(A2DP, 0, AE01, ["write"]),
+        )
+        dev = ble.Device(debug=True)
+        with contextlib.redirect_stderr(io.StringIO()):
+            dev.open()
+        try:
+            payload = bytearray(
+                ble.protocol.encode_eq(
+                    ble.protocol.EQ_PRESETS["Rock"], 1
+                )[8:-1]
+            )
+            payload[7:9] = b"\x21\x03"
+            packet = ble.protocol.pack_rcsp(0xFF, bytes(payload), 1)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(ble.BleError):
+                    dev._write(packet)
+            report = err.getvalue()
+            self.assertIn("write: refused", report)
+            self.assertIn("EQ", report)
+            self.assertEqual(
+                self.bus.find(
+                    bluez.CHARACTERISTIC, dev.write_path, "WriteValue"
+                ),
+                [],
+            )
+        finally:
+            dev.close()
+
+    def test_handle_notification_partial_frame_waits_for_remainder(self):
+        notify_path = f"{A2DP}/service0001/char0001"
+        dev = ble.Device()
+        dev.notify_path = notify_path
+        dev._loop = mock.Mock()
+        dev._pending = (ble.protocol.parse_battery, None)
+        response = bytes.fromhex("FEDCBA00C100050001020049EF")
+        dev._handle_notification(notify_path, response[:10])
+        self.assertIsNone(dev._pending[1])
+        self.assertFalse(dev._loop.quit.called)
+        dev._handle_notification(notify_path, response[10:])
+        self.assertEqual(dev._pending[1], 73)
+        self.assertTrue(dev._loop.quit.called)
+
 
 if __name__ == "__main__":
     unittest.main()

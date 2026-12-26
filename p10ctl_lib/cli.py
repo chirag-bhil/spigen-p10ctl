@@ -71,7 +71,44 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    eq_parser = subparsers.add_parser(
+        "eq", help="read or set the 10-band hardware equalizer"
+    )
+    eq_subparsers = eq_parser.add_subparsers(
+        dest="eq_command", required=True
+    )
+    eq_subparsers.add_parser("get", help="read the current equalizer curve")
+    eq_set_parser = eq_subparsers.add_parser(
+        "set", help="set 10 band gains in dB (60..16000 Hz)"
+    )
+    eq_set_parser.add_argument(
+        "gains", nargs=10, type=float, metavar="GAIN"
+    )
+    eq_preset_parser = eq_subparsers.add_parser(
+        "preset", help="apply a named equalizer preset"
+    )
+    eq_preset_parser.add_argument("name")
+    eq_subparsers.add_parser(
+        "list", help="list the built-in presets (no connection needed)"
+    )
+
     return parser
+
+
+def _format_eq_gains(gains) -> str:
+    return " ".join(
+        f"{freq}={gain:+.2f}"
+        for freq, gain in zip(protocol.EQ_FREQUENCIES, gains)
+    )
+
+
+def _print_eq_list() -> None:
+    print("Vendor app presets:")
+    for name, gains in protocol.VENDOR_EQ_PRESETS.items():
+        print(f"  {name}: {_format_eq_gains(gains)}")
+    print("Community presets (r/headphonesindia):")
+    for name, gains in protocol.COMMUNITY_EQ_PRESETS.items():
+        print(f"  {name}: {_format_eq_gains(gains)}")
 
 
 def _describe_anc(reading) -> str:
@@ -99,6 +136,10 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
     args = parser.parse_args(argv)
     if device_factory is None:
         device_factory = _default_device_factory
+
+    if args.command == "eq" and args.eq_command == "list":
+        _print_eq_list()
+        return 0
 
     device = None
     try:
@@ -144,6 +185,47 @@ def main(argv: list[str] | None = None, device_factory=None) -> int:
                 f"(device reports: {reported})"
             )
             return 0
+
+        if args.command == "eq":
+            if args.eq_command == "get":
+                profile = device.eq_read()
+                if profile is None:
+                    print(
+                        "EQ: not supported (no reply to the FE 01 20 read probe)",
+                        file=sys.stderr,
+                    )
+                    return 1
+                print(f"EQ: {_format_eq_gains(profile.gains)}")
+                return 0
+
+            if args.eq_command == "set":
+                gains = protocol.normalize_eq_gains(args.gains)
+                if any(abs(g) > protocol.EQ_GAIN_MAX for g in args.gains):
+                    print(
+                        "p10ctl: warning: EQ gains are clamped to ±8 dB",
+                        file=sys.stderr,
+                    )
+                device.eq_set(gains)
+                profile = device.eq_read()
+                reported = (
+                    "not supported"
+                    if profile is None
+                    else _format_eq_gains(profile.gains)
+                )
+                print(f"EQ set (device reports: {reported})")
+                return 0
+
+            if args.eq_command == "preset":
+                name, gains = protocol.resolve_eq_preset(args.name)
+                device.eq_set(gains)
+                profile = device.eq_read()
+                reported = (
+                    "not supported"
+                    if profile is None
+                    else _format_eq_gains(profile.gains)
+                )
+                print(f"EQ preset {name} set (device reports: {reported})")
+                return 0
 
         if args.command == "battery":
             level = device.battery()
