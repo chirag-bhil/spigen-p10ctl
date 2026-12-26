@@ -49,6 +49,7 @@ CCCD_POLL_INTERVAL = 0.05
 NOTIFY_SETTLE = 0.2
 FOLLOW_UP_DELAY = 0.08
 AUTH_PROBE_SECONDS = 2.0
+EQ_REPLY_TIMEOUT = 3.0
 
 
 class BleError(RuntimeError):
@@ -73,6 +74,8 @@ class Device:
         self.write_path = None
         self.notify_path = None
         self.battery_path = None
+        self.notify_mtu: int | None = None
+        self._frame_stream = protocol.FrameStream()
         self.write_flags: tuple[str, ...] = ()
         self._write_lock = threading.Lock()
         self._last_write_at: float | None = None
@@ -471,6 +474,7 @@ class Device:
         except (TypeError, ValueError) as error:
             self._debug(f"notify: MTU {self.notify_path} = unknown ({error})")
             return
+        self.notify_mtu = value
         if value <= 23:
             self._debug(
                 f"notify: MTU {self.notify_path} = {value} "
@@ -579,17 +583,19 @@ class Device:
             self._probe_replies.append(bytes(data))
         if self.listen_mode:
             self._notification_count += 1
+        if self.notify_path is not None and path != self.notify_path:
+            return
+        for frame in self._frame_stream.feed(data):
+            self._dispatch_frame(frame)
+
+    def _dispatch_frame(self, data: bytes) -> None:
         if self._collected is not None:
-            if self.notify_path is not None and path != self.notify_path:
-                return
             matcher, _ = self._pending
             value = matcher(data)
             if value is not None:
                 self._collected.append(value)
             return
         if self._pending is None:
-            return
-        if self.notify_path is not None and path != self.notify_path:
             return
         matcher, _ = self._pending
         value = matcher(data)
@@ -656,6 +662,11 @@ class Device:
                     raise BleError(
                         "refusing to write: RCSP write characteristic is not writable"
                     )
+                if self.notify_mtu is not None and len(packet) > self.notify_mtu - 3:
+                    raise BleError(
+                        f"refusing to write: frame is {len(packet)} bytes but the MTU is "
+                        f"{self.notify_mtu} ({self.notify_mtu - 3} bytes usable) — no chunking implemented"
+                    )
                 write_type = "command" if "write-without-response" in flags else "request"
                 self._debug(
                     f"write: path={self.write_path} type={write_type} hex={packet.hex()}"
@@ -687,6 +698,7 @@ class Device:
         current_packet = packet
         current_follow_up = follow_up
         for attempt in range(1, attempts + 1):
+            self._frame_stream.reset()
             collected = [] if collect_all else None
             self._pending = (matcher, None)
             if collect_all:
@@ -767,6 +779,119 @@ class Device:
         )
         self._log(f"anc: read reply mode/scene/level={reading!r}")
         return reading
+
+    def eq_apply(self, gains, master=None, timeout=None) -> protocol.EqApplyResult:
+        normalized = protocol.normalize_eq_gains(gains)
+        master_db = (
+            protocol.eq_headroom_master(normalized)
+            if master is None
+            else protocol.normalize_eq_master(master)
+        )
+        wait = timeout if timeout is not None else EQ_REPLY_TIMEOUT
+        tried = []
+        for version in ("v2", "v1"):
+            sequence = self._next_sequence()
+            if version == "v2":
+                packet = protocol.encode_eq_v2(normalized, master_db, sequence)
+            else:
+                packet = protocol.encode_eq_v1(normalized, master_db, sequence)
+
+            def matcher(data: bytes, sequence=sequence):
+                frame = protocol.parse_frame(data)
+                if (
+                    frame is None
+                    or frame.is_command
+                    or frame.opcode != protocol.OPCODE_CUSTOM
+                    or frame.sequence != sequence
+                ):
+                    return None
+                return (frame.status, frame.payload)
+
+            reply = self._query(packet, matcher, wait, attempts=1)
+            tried.append(version)
+            if reply is not None:
+                status, payload = reply
+                self._log(
+                    f"eq: apply {version} seq={sequence} status={status} "
+                    f"master={master_db} reply={payload.hex()}"
+                )
+                return protocol.EqApplyResult(
+                    ok=status == 0,
+                    version=version,
+                    status=status,
+                    master=master_db,
+                    payload=payload,
+                    tried=tuple(tried),
+                )
+            self._log(
+                f"eq: apply {version} seq={sequence} no reply — reading back"
+            )
+            readback = self.eq_read(wait)
+            if (
+                readback is not None
+                and readback.profile is not None
+                and protocol.eq_curve_matches(normalized, readback.profile)
+            ):
+                self._log(
+                    f"eq: apply {version} confirmed by read-back: "
+                    f"{readback.raw.hex()}"
+                )
+                return protocol.EqApplyResult(
+                    ok=True,
+                    version=version,
+                    status=None,
+                    master=master_db,
+                    payload=readback.raw,
+                    tried=tuple(tried),
+                    readback_confirmed=True,
+                )
+            self._log(f"eq: apply {version} read-back does not match (or failed)")
+        self._log("eq: apply: no reply to v2 (0x22) or v1 (0x20) write")
+        return protocol.EqApplyResult(
+            ok=False,
+            version="none",
+            status=None,
+            master=master_db,
+            payload=None,
+            tried=tuple(tried),
+        )
+
+    def eq_read(self, timeout: float | None = None) -> protocol.EqReadResult | None:
+        for version, attr, encoder in (
+            ("v2", 0x22, protocol.encode_eq_read_v2),
+            ("v1", 0x20, protocol.encode_eq_read),
+        ):
+            sequence = self._next_sequence()
+
+            def matcher(data: bytes, attr=attr, version=version):
+                reply = protocol.parse_custom_reply(data)
+                if reply is None or reply[0] != attr:
+                    return None
+                frame = protocol.parse_frame(data)
+                profile = protocol.parse_eq_reply(data)
+                return protocol.EqReadResult(
+                    version=version,
+                    profile=profile,
+                    raw=frame.payload if frame else b"",
+                )
+
+            result = self._query(encoder(sequence), matcher, timeout, attempts=1)
+            if result is not None:
+                if result.profile is not None:
+                    self._log(
+                        f"eq: read {version} reply mode={result.profile.mode} "
+                        f"master={result.profile.master_gain} "
+                        f"gains={result.profile.gains}"
+                    )
+                else:
+                    self._log(
+                        f"eq: read {version} unparsable "
+                        f"reply={result.raw.hex()}"
+                    )
+                return result
+            self._log(f"eq: read {version} probe no reply")
+        self._log("eq: read probe FE 01 22 and FE 01 20 got no reply")
+        return None
 
     def gaming(self, enabled: bool) -> bytes:
         packet = protocol.encode_gaming(enabled, self._next_sequence())
@@ -899,6 +1024,8 @@ class Device:
     def close(self) -> None:
         self._probe_replies = []
         self._probe_active = False
+        self._frame_stream.reset()
+        self.notify_mtu = None
         self._notify_stop.set()
         thread = self._notify_thread
         self._notify_thread = None

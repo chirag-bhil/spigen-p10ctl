@@ -13,6 +13,7 @@ An unofficial Linux command-line controller for the Spigen SA-HP P10 headphones,
 - **ANC profiles** — deep, adaptive, commuting, anti-wind, transparency, off
 - **Battery level** — read the current charge (and charging state) from the headphones
 - **Gaming mode** — turn low-latency gaming mode on or off
+- **10-band EQ** — set the hardware equalizer by gain values or a built-in preset
 - **Status** — one command to show the current state of all of the above
 
 Everything goes through BLE using BlueZ, the Bluetooth stack Linux already ships.
@@ -70,6 +71,14 @@ From a checkout:
 ./p10ctl gaming on
 ./p10ctl gaming off
 
+# read or set the 10-band hardware equalizer (gain range -10..+8 dB)
+./p10ctl eq get
+./p10ctl eq set 3 -2 1 2 4 4 3 2 3 2
+./p10ctl eq preset "Default Flat"
+./p10ctl eq preset "Spigen Default (stock)"
+./p10ctl eq preset rock
+./p10ctl eq list
+
 # show ANC, battery and gaming mode
 ./p10ctl status
 
@@ -104,6 +113,19 @@ Battery level, charging state and gaming mode come from the device's `0xC1` GetA
 response; `status` adds `(charging)` when the battery reports it is charging. Run as your normal
 user, not with `sudo`.
 
+The EQ gains are given in band order (60, 220, 500, 1000, 2000, 2500, 5000, 7500, 12000,
+16000 Hz) and clamped to -10..+8 dB. The v2 (`0x22`) frame is confirmed working on the SA-HP
+P10: a `0xFF` reply with status 0 confirms the write, and a v1 (`0x20`) fallback is sent only
+if v2 gets no reply and the read-back does not match. A no-op write that does not change the
+curve gets no reply from the device, so `p10ctl` reads the EQ back and compares it by frequency;
+a match is reported as `confirmed (read-back matches)`. Read-back prints the bands the device
+actually reported — the stock curve has seven bands from 60 to 7500 Hz. `eq list` shows the 9
+vendor-app presets (including "Spigen Default (stock)") and 7 r/headphonesindia community
+presets. Close the official Spigen Audio app before using `p10ctl` — only one app can hold the
+BLE control link at a time. The EQ is stored on the chip, so `./p10ctl eq preset "Default Flat"`
+remains the recovery path back to flat; `eq get` prints raw hex for an unparsable reply and "no
+reply" if neither read probe (`FE 01 22`, then `FE 01 20`) is answered.
+
 ## Safety
 
 Writes are limited to the documented RCSP frames by an allowlist in code: unknown opcodes and
@@ -128,9 +150,13 @@ and confirmed against
 [Depth118/Spigen-Audio-CTRL](https://github.com/Depth118/Spigen-Audio-CTRL) (official app HCI
 log + decompiled RCSP library), both MIT licensed. Thanks to their authors for publishing the
 protocol notes. The confirmed RCSP frame format and response layout follow
-Depth118/Spigen-Audio-CTRL; the `0x03` GetTargetInfo handshake and RcspAuth reset frame are
-documented by
-[JonyBepary/OpenRCSP-SDK](https://github.com/JonyBepary/OpenRCSP-SDK).
+Depth118/Spigen-Audio-CTRL, as do the v1 EQ layout and read capture; the working EQ v2 frame
+(attr `0x22`), headroom master calculation and stock "Signature" preset come from
+[iamnaveenoff/tonrail](https://github.com/iamnaveenoff/tonrail) (v1.1.0, Flutter). The `0x03`
+GetTargetInfo handshake, "Parametric EQ v2" layout and RcspAuth reset frame are documented by
+[JonyBepary/OpenRCSP-SDK](https://github.com/JonyBepary/OpenRCSP-SDK). EQ presets come from the
+vendor app preset table and the r/headphonesindia community (u/itz_Krishiii,
+u/Accomplished_Tour_66, u/Naadan_Kaizoku, u/Royal_Bike_3458, u/Reixx_22 and u/Tight-Refuse).
 
 ## License
 
